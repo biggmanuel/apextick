@@ -65,5 +65,31 @@ check("SOL/USDT regime written as TRENDING", sol_reg is not None and sol_reg["re
 r2, v2 = mgr.analyze_regime_and_volatility(sol_ohlcv)
 check("analyze_regime_and_volatility keeps 2-tuple contract", r2 == "TRENDING" and v2 in ("LOW", "HIGH", "EXTREME"), f"{r2}/{v2}")
 
+# ---- 5. 250-bar chart metrics: EMA9/21/50/200, spread, Wilder ADX14, RSI14, 24h high/low
+up_bars = make_ohlcv([100.0 + i * 0.5 for i in range(250)], spread=1.0)
+up_chart = R.analyze_chart_metrics(up_bars, drop_forming_live_bar=False)
+check("uptrend 250 bars -> EMA9 > EMA21 > EMA50 > EMA200 and positive spread",
+      up_chart["ema9"] > up_chart["ema21"] > up_chart["ema50"] > up_chart["ema200"] > 0 and up_chart["ema_spread_pct"] > 5.0,
+      str({k: up_chart[k] for k in ("ema9", "ema21", "ema50", "ema200", "ema_spread_pct")}))
+check("uptrend 250 bars -> strong ADX14 >= 25 and valid 24h high/low",
+      up_chart["adx14"] >= 25.0 and up_chart["high_24h"] > up_chart["low_24h"] > 0,
+      f"adx={up_chart['adx14']} hi24={up_chart['high_24h']}")
+
+down_bars = make_ohlcv([300.0 - i * 0.5 for i in range(250)], spread=1.0)
+down_chart = R.analyze_chart_metrics(down_bars, drop_forming_live_bar=False)
+check("downtrend 250 bars -> EMA9 < EMA21 < EMA50 < EMA200 and negative spread",
+      0 < down_chart["ema9"] < down_chart["ema21"] < down_chart["ema50"] < down_chart["ema200"] and down_chart["ema_spread_pct"] < -5.0,
+      f"spread={down_chart['ema_spread_pct']}")
+
+# Persisted into market_regimes and BTC MARKET_STATE on cycle
+mgr.fetch_klines = lambda pair, timeframe='1h', limit=250: up_bars if pair == "BTC/USDT" else down_bars
+mgr.run_regime_cycle()
+sol_chart_row = q("SELECT ema9, ema50, ema200, ema_spread_pct, adx14, high_24h, low_24h FROM market_regimes WHERE pair='SOL/USDT'", fetch_one=True)
+check("run_regime_cycle persists per-pair EMA/ADX/24h breakout levels into market_regimes",
+      sol_chart_row is not None and float(sol_chart_row["ema200"]) > 0 and float(sol_chart_row["adx14"]) >= 25.0 and float(sol_chart_row["ema_spread_pct"]) < -5.0,
+      str(sol_chart_row))
+check("BTC macro spread, ADX14, and stack stored in MARKET_STATE",
+      MARKET_STATE.get("btc_macro_spread_pct", 0) > 5.0 and MARKET_STATE.get("btc_adx14", 0) >= 25.0 and MARKET_STATE.get("btc_ema_stack") == "BULLISH")
+
 print("\nFAILED:", fails if fails else "none")
 sys.exit(1 if fails else 0)

@@ -56,6 +56,9 @@ MARKET_STATE = {
     "btc_atr_1h": 0.0,
     "btc_market_state": "TREND",
     "btc_efficiency_ratio": 1.0,
+    "btc_macro_spread_pct": 0.0,
+    "btc_adx14": 0.0,
+    "btc_ema_stack": "NEUTRAL",
     "computed_allow": False,
     "computed_reason": "Waiting for BTC data (fail-closed)",
     "klines_1h": [],
@@ -144,7 +147,7 @@ def _apply_kline(k: dict):
         kl[-1] = row
     elif not kl or row["t"] > kl[-1]["t"]:
         kl.append(row)
-        del kl[:-60]
+        del kl[:-250]
     MARKET_STATE["klines_ts"] = time.time()
     if row["c"] > 0:
         MARKET_STATE["btc_price"] = row["c"]
@@ -156,7 +159,7 @@ def backfill_btc_history() -> bool:
     try:
         if _btc_rest is None:
             _btc_rest = ccxt.binance({'enableRateLimit': True, 'timeout': 8000})
-        ohlcv = _btc_rest.fetch_ohlcv('BTC/USDT', timeframe='1h', limit=60)
+        ohlcv = _btc_rest.fetch_ohlcv('BTC/USDT', timeframe='1h', limit=250)
         if not ohlcv:
             return False
         MARKET_STATE["klines_1h"] = [{"t": int(k[0]), "o": float(k[1]), "h": float(k[2]), "l": float(k[3]), "c": float(k[4]), "v": float(k[5])} for k in ohlcv]
@@ -577,7 +580,7 @@ def start_btc_stream_background():
             url = urls[url_idx % len(urls)]
             try:
                 ws = websocket.WebSocketApp(url, on_message=on_message, on_error=on_error, on_close=on_close)
-                ws.run_forever(ping_interval=60, ping_timeout=30, sslopt=_ssl_options())
+                ws.run_forever(ping_interval=20, ping_timeout=10, sslopt=_ssl_options())
             except Exception as e:
                 _log_throttled(f"ws_exc_{name}", "ERROR", "apextick_bot", f"WebSocket '{name}' crashed: {e}")
             if is_ticker:

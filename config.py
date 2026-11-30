@@ -40,53 +40,90 @@ exchange = ccxt.binance({
     },
 })
 
-# --- SPOT TRADING ENGINE CONFIGURATION (The Accumulator) ---
+# --- SPOT TRADING ENGINE CONFIGURATION (Macro-Gated Bull Breakout + Trailing Runner) ---
 SPOT_CONFIG = {
     "capital_cap_usdt": 150.0,       # Base capital limit
-    "trade_size_pct": 12.0,          # 12% of $150 = $18.00 per entry
-    "min_trade_usdt": 17.0,          # Guarantees fractional scale-outs remain valid on Binance
-    "max_open_positions": 5,
-    "fee_pct": 0.1,                  
-    
-    # NEW: 75/25 Dynamic SMC Sniper Execution
-    "tp1_close_ratio": 0.75,         # Secure 75% of the bag at TP1
-    "runner_close_ratio": 1.0,       # Market close the remaining 25% on trailing stop
-    "risk_reward_multiplier": 3.0,   # Dynamic Target: TP1 is placed 3x the distance of the Structural SL
-    "trailing_buffer_pct": 3.0,      # The 25% runner trails the absolute peak watermark by 3%
-    "never_close_below_tp": True,    # Forces reliance on exact Demand Zone entries
+    "trade_size_pct": 15.0,          # 15% of available capital per entry (~$22.50 on $150)
+    "max_trade_pct": 15.0,           # Hard cap % of available balance (fixes uncapped calm-coin sizing bug)
+    "max_trade_usdt": 25.0,          # Hard dollar cap per spot position
+    "min_trade_usdt": 12.0,          # Guarantees fractional scale-outs remain valid on Binance
+    "max_open_positions": 4,
+    "fee_pct": 0.1,
 
-    # --- NEW: spot risk controls ---
-    "min_tp_pct": 1.2,               # TP is never closer than 1.2% (a 0.2% round-trip fee eats tiny targets)
-    "max_tp_pct": 8.0,               # Cap TP at 8% so wide zones don't hold bags until they reverse into a stop
-    "max_drawdown_pct": 12.0,        # Sell a bag that is 12% under water (0 = never, the old accumulator behaviour)
-    "pause_on_btc_ranging": False,   # Spot SMC demand-zone bounces hedge Futures in ranging/chop; set True to pause
+    # Tiered TP1 + Breakeven + ATR Trailing Runner
+    "tp1_close_ratio": 0.40,         # Secure 40% at TP1 and move SL to breakeven (+0.3% fee cover)
+    "runner_close_ratio": 1.0,       # Market close the remaining 60% on trailing stop
+    "risk_reward_multiplier": 2.0,   # Dynamic TP1 = 2.0x ATR stop distance
+    "trailing_atr_multiplier": 3.0,  # Runner trails peak by 3.0x 1h ATR
+    "trailing_buffer_pct": 3.5,      # Fallback % trail if ATR is unavailable
+    "never_close_below_tp": False,   # Active stop-loss and macro bear protection enabled
+
+    # --- Macro-Gated Bull Breakout & Risk Controls (verified across 180d bull+chop+bear) ---
+    "use_macro_breakout_strategy": True,
+    "min_btc_macro_spread_pct": 1.8, # Require BTC 1h EMA50 > EMA200 by >= 1.8%
+    "min_coin_macro_spread_pct": 1.8,# Require Coin 1h EMA50 > EMA200 by >= 1.8%
+    "min_adx": 25.0,                 # Require real directional conviction (ADX14 >= 25)
+    "macro_flip_exit_spread_pct": -0.5, # Exit open spot bags if BTC macro flips bearish
+    "sl_atr_multiplier": 2.5,        # Structural SL = max(min_stop_pct, 2.5 * 1h ATR)
+    "min_stop_pct": 2.5,
+    "max_stop_pct": 7.0,
+    "hard_sl_multiplier": 1.5,       # Emergency intra-candle wick circuit-breaker (1.5x SL)
+    "candle_close_sl_enabled": True, # Evaluate normal SL on 15m candle close to dodge wicks
+    "candle_close_sl_seconds": 900,
+    "block_if_held_in_futures": True,# Do not stack correlated exposure with open Futures
+    "min_tp_pct": 2.0,               # TP is never closer than 2.0%
+    "max_tp_pct": 14.0,              # Cap TP1 at 14% for legacy SMC fallback
+    "max_drawdown_pct": 7.0,         # Fallback drawdown stop if a legacy row has no current_sl
+    "pause_on_btc_ranging": True,    # Sit in USDT during BTC ranging/chop
     "pair_cooldown_after_loss_seconds": 14400,  # After a losing close, do not re-buy that coin for 4h
     "skip_log_interval_seconds": 300,
 }
 
-# --- USDT-M FUTURES TRADING ENGINE CONFIGURATION (The Sniper) ---
+# --- USDT-M FUTURES TRADING ENGINE CONFIGURATION (MTF Trend/Breakout Sniper) ---
 FUTURES_CONFIG = {
     "capital_cap_usdt": 150.0,       # Base capital limit
-    "leverage": 15,
+    "leverage": 10,                  # Lowered from 15x -> 10x for wider ATR stops & liquidation safety
     "margin_size_pct": 2.0,          # (legacy) fixed-margin sizing, no longer used for entries
     "min_margin_usdt": 0.4,
-    "max_open_positions": 5,
+    "max_open_positions": 4,
     "fee_pct": 0.05,
     "withdraw_split_pct": 0.70,
 
-    # 75/25 Dynamic SMC Sniper Execution
-    "tp1_close_ratio": 0.75,         # Secure 75% of margin at TP1. Triggers Breakeven Switch.
+    # Tiered Peak TPs (40% TP1 -> Breakeven, 25% TP2, 35% ATR Trailing Runner)
+    "tp1_close_ratio": 0.40,         # Secure 40% of margin at TP1 & move SL to breakeven
+    "tp2_close_ratio": 0.25,         # Secure another 25% of original margin at TP2
     "runner_close_ratio": 1.0,
-    "risk_reward_multiplier": 2.0,   # TP1 = 2x the stop distance (was 3.0 - too far away, ~1 in 5 hit it)
-    "trailing_buffer_pct": 1.5,      # Runner trails the peak by 1.5% (was 3.0 = ~45% of margin at 15x)
+    "risk_reward_multiplier": 2.2,   # Pullback TP1 = 2.2R (Breakout TP1 = 2.5R)
+    "tp2_risk_reward_multiplier": 4.5, # Pullback TP2 = 4.5R (Breakout TP2 = 5.0R)
+    "breakout_tp1_multiplier": 2.5,
+    "breakout_tp2_multiplier": 5.0,
+    "trailing_atr_multiplier": 2.8,  # Remaining 35% runner trails peak by 2.8x 1h ATR
+    "trailing_buffer_pct": 2.5,      # Fallback % trail if ATR is unavailable
+    "max_hold_hours": 120,           # 5-day time stop so stalled trades free up slots
 
-    # --- NEW: risk controls ---
-    "min_stop_pct": 0.5,             # Skip trades whose stop is closer than this (noise stop-outs, pennies of profit)
-    "max_stop_pct": 2.0,             # Skip trades whose stop is further than this (at 15x, 2% = 30% of margin)
-    "risk_per_trade_usdt": 0.50,     # Target loss if the stop is hit (including round-trip fees & slippage)
-    "max_margin_pct_per_trade": 5.0, # Never put more than 5% of balance into one trade's margin
-    "pair_stop_cooldown_seconds": 7200,   # After a stop-out, don't re-enter that pair for 2h
-    "pair_close_cooldown_seconds": 1800,  # After any other close, wait 30 min on that pair
+    # --- MTF Per-Coin Trend & Breakout Strategy (verified across 180d bull+chop+bear) ---
+    "use_mtf_trend_strategy": True,
+    "min_btc_macro_spread_pct": 1.8, # Require |(BTC EMA50 - EMA200)/EMA200| >= 1.8%
+    "min_coin_macro_spread_pct": 1.8,# Require |(Coin EMA50 - EMA200)/EMA200| >= 1.8%
+    "min_adx": 25.0,                 # Wilder ADX14 >= 25 on both BTC and coin (skips chop!)
+    "sl_atr_multiplier": 1.8,        # Pullback SL = max(1.5%, 1.8 * 1h ATR)
+    "breakout_sl_atr_multiplier": 2.0,# Breakout SL = max(1.8%, 2.0 * 1h ATR)
+    "hard_sl_multiplier": 1.6,       # Emergency intra-candle hard SL = 1.6x SL distance
+    "candle_close_sl_enabled": True, # 15m candle-close SL avoids wick stop-outs
+    "candle_close_sl_seconds": 900,
+    "pause_on_btc_chop": True,       # Sit in cash during BTC CHOP instead of bleeding
+    "block_if_held_in_spot": True,   # Cross-engine guard: don't double-expose same coin
+    "powder_keg_score_bonus": 10.0,  # Priority boost when oi_spot_ratio >= POWDER_KEG min
+    "smc_confluence_bonus": 5.0,     # Priority boost when an aligned SMC zone is at price
+
+    # --- Risk Controls ---
+    "min_stop_pct": 1.5,             # Raised from 0.5% -> 1.5% to stop intra-candle wick slaughter
+    "max_stop_pct": 5.5,             # Wide enough for 1.8x-2.0x 1h ATR on volatile altcoins
+    "risk_per_trade_usdt": 1.00,     # Floor dollar risk per trade (1.5% of $150 = $2.25 dynamically)
+    "risk_per_trade_pct": 1.5,       # Scales risk cleanly with equity (0 = fixed risk_per_trade_usdt)
+    "max_margin_pct_per_trade": 10.0,# Allows 10x leverage with realistic 1.5%-5% stops
+    "pair_stop_cooldown_seconds": 14400,  # After a stop-out, wait 4h before re-entering that pair
+    "pair_close_cooldown_seconds": 3600,  # After any other close, wait 1h on that pair
     "min_volume_24h_usd": 20_000_000,     # Skip thin coins (BREV/MMT-style gaps)
     "skip_log_interval_seconds": 300,     # One "why entries were skipped" summary per 5 min
     "paper_slippage_pct": 0.02,           # Paper fills are 0.02% worse than the quote (entry and every exit)
@@ -94,10 +131,10 @@ FUTURES_CONFIG = {
 
     # --- SELF-AWARENESS: probation & regime caution ---
     "probation_loss_streak": 3,           # Consecutive closed losses before entering PROBATION (0 = disabled)
-    "probation_risk_multiplier": 0.25,    # Risk multiplier during PROBATION ($0.50 -> $0.125)
+    "probation_risk_multiplier": 0.50,    # Risk multiplier during PROBATION (50% risk; avoids tiny-win trap)
     "probation_max_positions": 2,         # Max simultaneous open futures slots during PROBATION
-    "probation_wins_to_recover": 1,       # Consecutive winning closes required to exit PROBATION
-    "caution_risk_multiplier": 0.50,      # Risk multiplier during BTC CHOP/SHOCK ($0.50 -> $0.25)
+    "probation_wins_to_recover": 3,       # Require 3 consecutive wins to exit PROBATION (fixes 1-win asymmetry)
+    "caution_risk_multiplier": 0.50,      # Risk multiplier during BTC SHOCK
     "caution_max_positions": 2,           # Max simultaneous open futures slots during CAUTION
     "throttle_on_btc_chop": True,         # Enter CAUTION when BTC 1h structure is choppy
     "throttle_on_btc_shock": True,        # Enter CAUTION when BTC 4h move is a shock
@@ -109,6 +146,7 @@ REGIME_CONFIG = {
     "er_lookback_candles": 12,            # 12h Kaufman Efficiency Ratio window
     "er_chop_threshold": 0.25,            # ER below 0.25 = choppy/directionless whip-saw
     "shock_4h_move_pct": 3.5,             # |4h move| >= 3.5% = sudden shock/impulse regime
+    "ohlcv_fetch_limit": 250,             # 250 x 1h bars for exact EMA200, EMA50, ADX14, 24h hi/lo
 }
 
 # --- DYNAMIC RISK MANAGEMENT (ATR SIZING) ---

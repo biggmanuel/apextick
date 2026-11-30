@@ -1,12 +1,14 @@
 import os
+import random
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from dotenv import load_dotenv
 
 # =============================================================================
 # APEXTICK: MASTER DATABASE CONFIGURATION (INSTITUTIONAL QUANT SCHEMA)
-# (Upgraded for 75/25 SMC Sniper Architecture)
+# (Upgraded for MTF Trend/Breakout, Candle-Close SL, and Tiered Peak TPs)
 # =============================================================================
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -17,6 +19,26 @@ IS_POSTGRES = DATABASE_URL.startswith("postgres")
 
 if not IS_POSTGRES:
     SQLITE_DB_PATH = os.getenv("SQLITE_DB_PATH", str(BASE_DIR / "apextick.db"))
+
+SQLITE_LOCK_MAX_RETRIES = 5
+SQLITE_LOCK_BASE_DELAY = 0.05
+
+def _is_sqlite_lock_error(exc: Exception) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return ("locked" in msg) or ("busy" in msg)
+
+def _run_with_lock_retry(fn):
+    """Retries transient SQLite lock/busy errors with exponential jittered backoff."""
+    for attempt in range(SQLITE_LOCK_MAX_RETRIES + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if IS_POSTGRES or not _is_sqlite_lock_error(exc) or attempt >= SQLITE_LOCK_MAX_RETRIES:
+                raise
+            delay = SQLITE_LOCK_BASE_DELAY * (2 ** attempt) + random.uniform(0.0, 0.03)
+            time.sleep(delay)
 
 def get_connection():
     """Establishes a connection to the active database (PostgreSQL or SQLite)."""
@@ -34,42 +56,43 @@ def get_connection():
         return conn
 
 def execute_query(query: str, params: tuple = (), fetch_one: bool = False, fetch_all: bool = False, commit: bool = False):
-    """Executes a SQL query safely across both SQLite and PostgreSQL."""
-    conn = get_connection()
-    try:
-        if IS_POSTGRES:
-            query = query.replace("?", "%s")
-            
-        cursor = conn.cursor()
-        cursor.execute(query, params)
-        
-        result = None
-        if fetch_one:
-            row = cursor.fetchone()
-            result = dict(row) if row else None
-        elif fetch_all:
-            rows = cursor.fetchall()
-            result = [dict(r) for r in rows]
-            
-        if commit:
-            conn.commit()
-            
-        return result
-    finally:
-        conn.close()
+    """Executes a SQL query safely across both SQLite and PostgreSQL with SQLite lock retry."""
+    def _op():
+        conn = get_connection()
+        try:
+            q = query.replace("?", "%s") if IS_POSTGRES else query
+            cursor = conn.cursor()
+            cursor.execute(q, params)
+
+            result = None
+            if fetch_one:
+                row = cursor.fetchone()
+                result = dict(row) if row else None
+            elif fetch_all:
+                rows = cursor.fetchall()
+                result = [dict(r) for r in rows]
+
+            if commit:
+                conn.commit()
+
+            return result
+        finally:
+            conn.close()
+    return _run_with_lock_retry(_op)
 
 def execute_update_rowcount(query: str, params: tuple = ()) -> int:
     """Runs a single UPDATE/DELETE in one commit and returns rows modified (for atomic status guards)."""
-    conn = get_connection()
-    try:
-        if IS_POSTGRES:
-            query = query.replace("?", "%s")
-        cursor = conn.cursor()
-        cursor.execute(query, params)
-        conn.commit()
-        return cursor.rowcount
-    finally:
-        conn.close()
+    def _op():
+        conn = get_connection()
+        try:
+            q = query.replace("?", "%s") if IS_POSTGRES else query
+            cursor = conn.cursor()
+            cursor.execute(q, params)
+            conn.commit()
+            return cursor.rowcount
+        finally:
+            conn.close()
+    return _run_with_lock_retry(_op)
 
 def execute_batch(statements) -> int:
     """
@@ -79,20 +102,21 @@ def execute_batch(statements) -> int:
     """
     if not statements:
         return 0
-    conn = get_connection()
-    changed = 0
-    try:
-        cursor = conn.cursor()
-        for query, params in statements:
-            if IS_POSTGRES:
-                query = query.replace("?", "%s")
-            cursor.execute(query, params)
-            if cursor.rowcount and cursor.rowcount > 0:
-                changed += cursor.rowcount
-        conn.commit()
-        return changed
-    finally:
-        conn.close()
+    def _op():
+        conn = get_connection()
+        changed = 0
+        try:
+            cursor = conn.cursor()
+            for query, params in statements:
+                q = query.replace("?", "%s") if IS_POSTGRES else query
+                cursor.execute(q, params)
+                if cursor.rowcount and cursor.rowcount > 0:
+                    changed += cursor.rowcount
+            conn.commit()
+            return changed
+        finally:
+            conn.close()
+    return _run_with_lock_retry(_op)
 
 def prune_logs(keep_days: int = 7):
     """Deletes log rows older than keep_days so the logs table does not grow forever."""
@@ -233,12 +257,15 @@ def init_db():
     except Exception:
         pass
 
-    # --- DYNAMIC MIGRATION: sniper columns for databases created before the 75/25 upgrade ---
+    # --- DYNAMIC MIGRATION: sniper, hard-SL, candle-SL & tiered TP columns ---
     sniper_columns = {
         "ob_edge_price": "REAL DEFAULT 0.0",
         "current_sl": "REAL DEFAULT 0.0",
+        "hard_sl": "REAL DEFAULT 0.0",
         "dynamic_tp1": "REAL DEFAULT 0.0",
+        "dynamic_tp2": "REAL DEFAULT 0.0",
         "watermark_price": "REAL DEFAULT 0.0",
+        "last_sl_check_bucket": "INTEGER DEFAULT 0",
     }
     extra_columns = {
         "spot_trades": {"remaining_qty": "REAL DEFAULT 0.0"},
@@ -288,16 +315,56 @@ def init_db():
         )
     """, commit=True)
 
-    # 8. Market Regimes (NEW: Trend vs Range State Machine)
+    # 8. Market Regimes (Trend, Volatility & Per-Pair 1h Chart Metrics)
     execute_query(f"""
         CREATE TABLE IF NOT EXISTS market_regimes (
             id {pk},
             pair TEXT UNIQUE NOT NULL,
             regime TEXT DEFAULT 'TRENDING',    -- 'TRENDING' or 'RANGING'
             volatility_state TEXT DEFAULT 'LOW', -- 'LOW', 'HIGH', 'EXTREME'
+            ema9 REAL DEFAULT 0.0,
+            ema21 REAL DEFAULT 0.0,
+            ema50 REAL DEFAULT 0.0,
+            ema200 REAL DEFAULT 0.0,
+            ema_spread_pct REAL DEFAULT 0.0,
+            rsi14 REAL DEFAULT 50.0,
+            prev_rsi14 REAL DEFAULT 50.0,
+            adx14 REAL DEFAULT 0.0,
+            high_24h REAL DEFAULT 0.0,
+            low_24h REAL DEFAULT 0.0,
+            prev_high REAL DEFAULT 0.0,
+            prev_low REAL DEFAULT 0.0,
+            prev_close REAL DEFAULT 0.0,
+            last_open REAL DEFAULT 0.0,
+            last_close REAL DEFAULT 0.0,
+            last_candle_ts INTEGER DEFAULT 0,
             updated_at TEXT NOT NULL
         )
     """, commit=True)
+
+    regime_chart_columns = {
+        "ema9": "REAL DEFAULT 0.0",
+        "ema21": "REAL DEFAULT 0.0",
+        "ema50": "REAL DEFAULT 0.0",
+        "ema200": "REAL DEFAULT 0.0",
+        "ema_spread_pct": "REAL DEFAULT 0.0",
+        "rsi14": "REAL DEFAULT 50.0",
+        "prev_rsi14": "REAL DEFAULT 50.0",
+        "adx14": "REAL DEFAULT 0.0",
+        "high_24h": "REAL DEFAULT 0.0",
+        "low_24h": "REAL DEFAULT 0.0",
+        "prev_high": "REAL DEFAULT 0.0",
+        "prev_low": "REAL DEFAULT 0.0",
+        "prev_close": "REAL DEFAULT 0.0",
+        "last_open": "REAL DEFAULT 0.0",
+        "last_close": "REAL DEFAULT 0.0",
+        "last_candle_ts": "INTEGER DEFAULT 0",
+    }
+    for col, col_type in regime_chart_columns.items():
+        try:
+            execute_query(f"ALTER TABLE market_regimes ADD COLUMN {col} {col_type}", commit=True)
+        except Exception:
+            pass  # Column already exists, proceed normally
 
 
     # --- INDEXES (the engines query these tables every 3 seconds) ---

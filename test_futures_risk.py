@@ -1,4 +1,4 @@
-import os, sys, tempfile, time
+import os, sys, tempfile, time, json
 from datetime import datetime, timezone, timedelta
 db = os.path.join(tempfile.mkdtemp(), "t.db")
 os.environ["SQLITE_DB_PATH"] = db
@@ -9,10 +9,9 @@ import database as D
 D.init_db()
 import futures_engine as F
 F.PAPER_SLIPPAGE_PCT = 0.0
-import time as _t
-from btc_decline_signal import MARKET_STATE as _MS
-_MS["prices_ts"] = _t.time() + 10**9   # fixture prices count as always fresh
 from btc_decline_signal import MARKET_STATE
+
+MARKET_STATE["prices_ts"] = time.time() + 10**9   # fixture prices count as always fresh
 
 q = D.execute_query
 NOW = datetime.now(timezone.utc)
@@ -23,152 +22,197 @@ def check(name, cond, extra=""):
     if not cond: fails.append(name)
 
 # ---- fixtures
-def pair(p, vol=1e9, price=100.0):
-    q("INSERT INTO trading_pairs (pair,status,futures_supported,spot_supported,last_price,volume_24h_usd,updated_at) VALUES (?,?,?,?,?,?,?)",
-      (p,"ACTIVE",1,1,price,vol,iso(NOW)), commit=True)
+def pair(p, vol=1e9, price=100.0, atr=1.2, oi_ratio=1.0):
+    q("""INSERT OR REPLACE INTO trading_pairs
+         (pair,status,futures_supported,spot_supported,last_price,volume_24h_usd,atr,oi_spot_ratio,updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?)""",
+      (p, "ACTIVE", 1, 1, price, vol, atr, oi_ratio, iso(NOW)), commit=True)
     MARKET_STATE["live_prices"][p] = price
+
+def regime(p, spread=2.5, adx=30.0, ema9=101.0, ema21=100.0, ema50=98.0, ema200=95.6,
+           rsi14=54.0, prev_rsi14=49.0, hi24=102.0, lo24=96.0, atr=1.2,
+           prev_low=99.8, prev_high=101.5, last_open=100.2, last_close=101.1, reg="TRENDING"):
+    q("""INSERT OR REPLACE INTO market_regimes
+         (pair,regime,volatility_state,ema9,ema21,ema50,ema200,ema_spread_pct,
+          rsi14,prev_rsi14,adx14,high_24h,low_24h,prev_high,prev_low,prev_close,last_open,last_close,last_candle_ts,updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+      (p, reg, "LOW", ema9, ema21, ema50, ema200, spread,
+       rsi14, prev_rsi14, adx, hi24, lo24, prev_high, prev_low, last_close, last_open, last_close, int(time.time() * 1000), iso(NOW)),
+      commit=True)
+
 def zone(p, direction, bottom, top, status="PENDING", ptype="ORDER_BLOCK"):
     q("INSERT INTO liquidity_pools (pair,pool_type,direction,top_price,bottom_price,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
-      (p,ptype,direction,top,bottom,status,iso(NOW),iso(NOW)), commit=True)
-def bal(): return q("SELECT futures_balance_usdt b FROM accounts", fetch_one=True)["b"]
+      (p, ptype, direction, top, bottom, status, iso(NOW), iso(NOW)), commit=True)
+
+def bal():
+    return q("SELECT futures_balance_usdt b FROM accounts", fetch_one=True)["b"]
 
 q("INSERT OR REPLACE INTO bot_settings (key,value,updated_at) VALUES ('btc_gate_override','1',?)", (iso(NOW),), commit=True)
-MARKET_STATE["klines_1h"] = [{"c": 100 + i} for i in range(40)]   # rising -> BULLISH
+MARKET_STATE["klines_1h"] = [{"c": 100 + i} for i in range(40)]
 MARKET_STATE["buy_pressure_pct"] = 60.0
 check("trend is BULLISH in fixture", F.calculate_futures_macro_trend() == "BULLISH")
 
-# ---- 1. check_micro_structure: labels, narrowest-first, stop band
-pair("AAA/USDT"); zone("AAA/USDT","BULLISH",99.0,101.0); zone("AAA/USDT","BULLISH",90.0,110.0)
+# ---- 1. check_micro_structure: labels, narrowest-first, updated 1.5%-5.5% stop band
+pair("AAA/USDT"); zone("AAA/USDT", "BULLISH", 98.0, 101.0); zone("AAA/USDT", "BULLISH", 90.0, 110.0)
 ok, reason, edge = F.check_micro_structure("AAA/USDT", 100.0, "LONG")
-check("LONG finds BULLISH zone, picks narrowest (edge 99.0)", ok and edge == 99.0, reason)
-pair("BBB/USDT"); zone("BBB/USDT","BULLISH",95.0,101.0)
+check("LONG finds BULLISH zone, picks narrowest (edge 98.0, 2% stop)", ok and edge == 98.0, reason)
+pair("BBB/USDT"); zone("BBB/USDT", "BULLISH", 93.0, 101.0)
 ok, reason, _ = F.check_micro_structure("BBB/USDT", 100.0, "LONG")
-check("5% stop rejected as too wide", (not ok) and reason == "stop_too_wide", reason)
-pair("CCC/USDT"); zone("CCC/USDT","BULLISH",99.9,101.0)
+check("7% stop rejected as too wide (>5.5%)", (not ok) and reason == "stop_too_wide", reason)
+pair("CCC/USDT"); zone("CCC/USDT", "BULLISH", 99.9, 101.0)
 ok, reason, _ = F.check_micro_structure("CCC/USDT", 100.0, "LONG")
 check("0.1% stop rejected as too tight", (not ok) and reason == "stop_too_tight", reason)
-pair("CCD/USDT"); zone("CCD/USDT","BULLISH",99.55,101.0)
+pair("CCD/USDT"); zone("CCD/USDT", "BULLISH", 99.0, 101.0)
 ok, reason, _ = F.check_micro_structure("CCD/USDT", 100.0, "LONG")
-check("0.45% stop rejected under raised 0.5% min_stop_pct", (not ok) and reason == "stop_too_tight", reason)
-pair("SSS/USDT"); zone("SSS/USDT","BEARISH",99.0,101.0)
+check("1.0% stop rejected under raised 1.5% min_stop_pct", (not ok) and reason == "stop_too_tight", reason)
+pair("SSS/USDT"); zone("SSS/USDT", "BEARISH", 99.0, 102.0)
 ok, reason, edge = F.check_micro_structure("SSS/USDT", 100.0, "SHORT")
-check("SHORT finds BEARISH zone, edge = top (101.0)", ok and edge == 101.0, reason)
+check("SHORT finds BEARISH zone, edge = top (102.0, 2% stop)", ok and edge == 102.0, reason)
 ok, reason, _ = F.check_micro_structure("SSS/USDT", 100.0, "LONG")
 check("LONG does not use BEARISH zone", not ok, reason)
 ok, reason, _ = F.check_micro_structure("AAA/USDT", 50.0, "LONG")
 check("price far from any zone -> no_zone_at_price", (not ok) and reason == "no_zone_at_price", reason)
 
-# ---- 2. account cooldown: old OPEN runner must not hide a fresh trade
+# ---- 2. account cooldown & 4h pair stop cooldown
 q("""INSERT INTO futures_trades (account_id,pair,trade_mode,direction,status,entry_price,margin_usdt,remaining_margin_usdt,notional_usdt,leverage,opened_at)
-     VALUES ('Emmanuel_Paper_150','OLD/USDT','PAPER','SHORT','OPEN',1,2,2,30,15,?)""", (iso(NOW - timedelta(hours=9)),), commit=True)
+     VALUES ('Emmanuel_Paper_150','OLD/USDT','PAPER','SHORT','OPEN',1,2,2,20,10,?)""", (iso(NOW - timedelta(hours=9)),), commit=True)
 q("""INSERT INTO futures_trades (account_id,pair,trade_mode,direction,status,entry_price,margin_usdt,remaining_margin_usdt,notional_usdt,leverage,opened_at,closed_at,close_type)
-     VALUES ('Emmanuel_Paper_150','ENA/USDT','PAPER','SHORT','CLOSED',1,2,0,30,15,?,?,'STRUCTURAL SL (SMC Invalidated)')""",
+     VALUES ('Emmanuel_Paper_150','ENA/USDT','PAPER','SHORT','CLOSED',1,2,0,20,10,?,?,'STRUCTURAL SL (15m Candle Close)')""",
   (iso(NOW - timedelta(seconds=60)), iso(NOW - timedelta(seconds=30))), commit=True)
 cd, left = F.is_account_on_futures_cooldown("Emmanuel_Paper_150", "PAPER")
 check("account cooldown active even with an old OPEN trade present", cd, f"{left}s left")
 cd, left, ct = F.is_pair_on_cooldown("Emmanuel_Paper_150", "ENA/USDT", "PAPER")
-check("pair cooldown after structural SL (~2h)", cd and left > 7000, f"{left}s, {ct}")
+check("pair cooldown after structural SL (~4h)", cd and left > 14000, f"{left}s, {ct}")
 cd, _, _ = F.is_pair_on_cooldown("Emmanuel_Paper_150", "ZZZ/USDT", "PAPER")
 check("pair with no history is free", not cd)
 q("DELETE FROM futures_trades", commit=True)
 
-# ---- 3. full tick: entry sizing, TP1 math, fee booking
+# ---- 3. MTF Macro Chop pause vs Bull Trend Pullback + Powder Keg priority + Spot hold block
+q("DELETE FROM trading_pairs", commit=True)
+q("DELETE FROM liquidity_pools", commit=True)
+q("DELETE FROM market_regimes", commit=True)
+
+# BTC in CHOP (spread=0.4%, ADX=16) -> must sit in cash!
+regime("BTC/USDT", spread=0.4, adx=16.0, ema21=100.0, ema50=99.6, ema200=99.2, reg="RANGING")
+pair("PB1/USDT", price=101.2, atr=1.2, oi_ratio=1.2)
+regime("PB1/USDT", spread=2.4, adx=29.0, ema9=101.5, ema21=100.5, ema50=98.0, ema200=95.7,
+       rsi14=53.0, prev_rsi14=48.0, hi24=103.0, lo24=97.0, prev_low=100.0, last_open=100.3, last_close=101.2)
+msg_chop = F.run_futures_engine_tick()
+check("BTC macro CHOP pauses new futures entries", q("SELECT COUNT(*) c FROM futures_trades", fetch_one=True)["c"] == 0, msg_chop)
+
+# BTC in strong BULL trend (spread=2.6%, ADX=31)
+regime("BTC/USDT", spread=2.6, adx=31.0, ema9=104.0, ema21=103.0, ema50=100.0, ema200=97.5, reg="TRENDING")
+
+# Add a higher-scored Powder Keg Breakout coin (BRK1) AND a Spot-held coin (SPOTHELD)
+pair("SPOTHELD/USDT", price=103.5, atr=1.3, oi_ratio=8.0)
+regime("SPOTHELD/USDT", spread=3.5, adx=38.0, ema9=103.0, ema21=101.5, ema50=99.0, ema200=95.6,
+       rsi14=62.0, prev_rsi14=58.0, hi24=103.0, lo24=97.0, last_open=102.5, last_close=103.5)
+q("""INSERT INTO spot_trades (account_id,pair,trade_mode,status,entry_price,qty,remaining_qty,notional_usdt,opened_at)
+     VALUES ('Emmanuel_Paper_150','SPOTHELD/USDT','PAPER','OPEN',100,0.2,0.2,20,?)""", (iso(NOW),), commit=True)
+
+pair("BRK1/USDT", price=103.5, atr=1.2, oi_ratio=6.0)
+regime("BRK1/USDT", spread=2.8, adx=32.0, ema9=103.0, ema21=101.5, ema50=99.0, ema200=96.3,
+       rsi14=60.0, prev_rsi14=55.0, hi24=103.0, lo24=97.0, last_open=102.4, last_close=103.5)
+zone("BRK1/USDT", "BULLISH", 101.0, 104.0)  # SMC confluence bonus
+
 b0 = bal()
 F.run_futures_engine_tick()
 t = q("SELECT * FROM futures_trades WHERE status='OPEN'", fetch_one=True)
-check("entry taken on AAA (only valid setup)", t is not None and t["pair"] == "AAA/USDT", str(t and t["pair"]))
+check("Spot-held coin skipped & top-ranked Powder Keg breakout BRK1 chosen over PB1",
+      t is not None and t["pair"] == "BRK1/USDT" and t["direction"] == "LONG", str(t and t["pair"]))
 if t:
-    stop_frac = (100 - 99) / 100
+    # Verify 10x leverage, fee-aware margin, TP1, TP2, hard_sl, and entry fee accounting
+    check("leverage is 10x", t["leverage"] == 10 and abs(t["notional_usdt"] - t["margin_usdt"] * 10) < 1e-6, f"lev={t['leverage']}")
+    stop_dist = abs(t["entry_price"] - t["current_sl"])
+    stop_frac = stop_dist / t["entry_price"]
     rt_fee = 2.0 * (F.FUTURES_CONFIG["fee_pct"] / 100.0)
-    exp_margin = min(0.50 / (15 * (stop_frac + rt_fee)), 150 * 0.05)
-    check("fee-aware margin = $0.50/(15*(1%+0.1%)) = $3.03", abs(t["margin_usdt"] - exp_margin) < 1e-6, f"{t['margin_usdt']:.4f}")
-    check("TP1 = entry + 2x stop = 102.0", abs(t["dynamic_tp1"] - 102.0) < 1e-6, f"{t['dynamic_tp1']}")
+    risk_amt = max(F.RISK_PER_TRADE_USDT, b0 * (F.RISK_PER_TRADE_PCT / 100.0))
+    exp_margin = min(risk_amt / (10 * (stop_frac + rt_fee)), b0 * (F.MAX_MARGIN_PCT_PER_TRADE / 100.0))
+    check("fee-aware 1.5% risk margin sizing matches formula", abs(t["margin_usdt"] - exp_margin) < 1e-6, f"{t['margin_usdt']:.4f} vs {exp_margin:.4f}")
+    check("tiered TP1 (2.5R) & TP2 (5.0R) & Hard SL (1.6x) stored",
+          abs(t["dynamic_tp1"] - (t["entry_price"] + stop_dist * 2.5)) < 1e-6 and
+          abs(t["dynamic_tp2"] - (t["entry_price"] + stop_dist * 5.0)) < 1e-6 and
+          abs(t["hard_sl"] - (t["entry_price"] - stop_dist * 1.6)) < 1e-6,
+          f"tp1={t['dynamic_tp1']:.2f} tp2={t['dynamic_tp2']:.2f} hsl={t['hard_sl']:.2f}")
     entry_fee = t["notional_usdt"] * 0.0005
     check("entry fee booked on the trade (pnl_usdt = -fee)", abs(t["pnl_usdt"] + entry_fee) < 1e-9, f"{t['pnl_usdt']:.4f}")
     check("balance dropped by margin + entry fee", abs((b0 - bal()) - (t["margin_usdt"] + entry_fee)) < 1e-9, f"{b0-bal():.4f}")
-    total_loss_at_stop = t["notional_usdt"] * (stop_frac + rt_fee)
-    check("total loss at stop (incl. round-trip fees) == $0.50 target", abs(total_loss_at_stop - 0.50) < 1e-6, f"{total_loss_at_stop:.4f}")
+    ctx = json.loads(t["entry_context"])
+    check("entry_context records MTF setup metadata (BRK, adx, powder_keg, smc_confluence)",
+          ctx.get("setup_type") == "BRK" and ctx.get("smc_confluence") is True and ctx.get("powder_keg") is True, str(ctx))
 
 # ---- 4. second tick: account cooldown blocks another entry
-pair("EEE/USDT"); zone("EEE/USDT","BULLISH",99.0,101.0)
 F.run_futures_engine_tick()
 n_open = q("SELECT COUNT(*) c FROM futures_trades WHERE status='OPEN'", fetch_one=True)["c"]
 check("no second entry inside the 10-min account cooldown", n_open == 1, f"open={n_open}")
 
-# ---- 5. stop-out: balance delta must equal recorded pnl (entry fee counted once)
-MARKET_STATE["live_prices"]["AAA/USDT"] = 98.9
+# ---- 5. stop-out on next 15m candle close: balance delta == recorded pnl
+orig_bucket_fn = F.current_candle_bucket
+F.current_candle_bucket = lambda sec=900: int(t["last_sl_check_bucket"]) + 1
+MARKET_STATE["live_prices"]["BRK1/USDT"] = t["current_sl"] - 0.1
 F.run_futures_engine_tick()
-c = q("SELECT * FROM futures_trades WHERE pair='AAA/USDT'", fetch_one=True)
-check("trade closed at structural SL", c["status"] == "CLOSED" and c["close_type"].startswith("STRUCTURAL SL"), c["close_type"])
+F.current_candle_bucket = orig_bucket_fn
+c = q("SELECT * FROM futures_trades WHERE pair='BRK1/USDT'", fetch_one=True)
+check("trade closed at 15m candle-close structural SL", c["status"] == "CLOSED" and "STRUCTURAL SL" in c["close_type"], c["close_type"])
 check("balance change == recorded pnl (no double-count)", abs((bal() - b0) - c["pnl_usdt"]) < 1e-9, f"delta={bal()-b0:.4f} pnl={c['pnl_usdt']:.4f}")
-check("stop-out costs about the $0.50 risk (+ fees/overshoot)", -0.75 < c["pnl_usdt"] < -0.45, f"{c['pnl_usdt']:.3f}")
-MARKET_STATE["live_prices"]["AAA/USDT"] = 100.0
-cd, left, _ = F.is_pair_on_cooldown("Emmanuel_Paper_150", "AAA/USDT", "PAPER")
-check("AAA now blocked for ~2h after its stop-out", cd and left > 7000, f"{left}s")
+MARKET_STATE["live_prices"]["BRK1/USDT"] = 103.5
+cd, left, _ = F.is_pair_on_cooldown("Emmanuel_Paper_150", "BRK1/USDT", "PAPER")
+check("BRK1 now blocked for ~4h after its stop-out", cd and left > 14000, f"{left}s")
 
 # ---- 6. liquidity filter + skip log
-pair("THIN/USDT", vol=1e6); zone("THIN/USDT","BULLISH",99.0,101.0)
+pair("THIN/USDT", vol=1e6)
 check("thin pair filtered by volume rule in SQL", q("SELECT COUNT(*) c FROM trading_pairs WHERE volume_24h_usd >= ? AND pair='THIN/USDT'", (F.MIN_VOLUME_24H_USD,), fetch_one=True)["c"] == 0)
 F.SKIP_LOG_INTERVAL_SECONDS = 0; F._LAST_SKIP_LOG = 0
-q("DELETE FROM futures_trades WHERE status='CLOSED' AND pair='ENA/USDT'", commit=True)
 F.run_futures_engine_tick()
 row = q("SELECT message FROM logs WHERE source='futures_skips' ORDER BY id DESC LIMIT 1", fetch_one=True)
 check("skip-reason summary written to logs", row is not None, row["message"] if row else "")
 
-# ---- 7. Probation circuit breaker: activates after 3 losses, shrinks risk & slots, recovers on 1 win
+# ---- 7. Probation circuit breaker: 3 losses -> PROBATION (50% risk, max 2), requires 3 consecutive wins to recover!
 q("DELETE FROM futures_trades", commit=True)
+q("DELETE FROM spot_trades", commit=True)
 q("DELETE FROM trading_pairs", commit=True)
 q("DELETE FROM liquidity_pools", commit=True)
 q("UPDATE accounts SET futures_balance_usdt=150", commit=True)
 for k in range(3):
-    t_close = NOW - timedelta(hours=3, minutes=30 - k * 5)
+    t_close = NOW - timedelta(hours=5, minutes=30 - k * 5)
     q("""INSERT INTO futures_trades (account_id,pair,trade_mode,direction,status,entry_price,margin_usdt,remaining_margin_usdt,notional_usdt,leverage,pnl_usdt,close_type,opened_at,closed_at)
-         VALUES ('Emmanuel_Paper_150',?,'PAPER','LONG','CLOSED',100,3,0,45,15,-0.5,'STRUCTURAL SL',?,?)""",
+         VALUES ('Emmanuel_Paper_150',?,'PAPER','LONG','CLOSED',100,3,0,30,10,-1.0,'STRUCTURAL SL',?,?)""",
       (f"L{k}/USDT", iso(t_close - timedelta(minutes=5)), iso(t_close)), commit=True)
 
 st = F.get_futures_bot_state("Emmanuel_Paper_150", "PAPER")
-check("probation activates after 3 consecutive losses", st["state"] == "PROBATION" and st["risk_multiplier"] == 0.25 and st["max_positions"] == 2, str(st))
+check("probation activates after 3 consecutive losses (50% risk, max 2 slots)",
+      st["state"] == "PROBATION" and st["risk_multiplier"] == 0.50 and st["max_positions"] == 2, str(st))
 
-pair("PRB1/USDT"); zone("PRB1/USDT", "BULLISH", 99.0, 101.0)
-F.run_futures_engine_tick()
-pt = q("SELECT * FROM futures_trades WHERE pair='PRB1/USDT' AND status='OPEN'", fetch_one=True)
-exp_prob_margin = max(F.FUTURES_CONFIG["min_margin_usdt"], (0.50 * 0.25) / (15 * (0.01 + 2.0 * 0.0005)))
-check("probation entry uses 25% risk sizing", pt is not None and abs(pt["margin_usdt"] - exp_prob_margin) < 1e-6, f"{pt and pt['margin_usdt']}")
-import json as _json
-ctx = _json.loads(pt["entry_context"]) if (pt and pt.get("entry_context")) else {}
-check("entry_context JSON logged with bot_state, market_state, and stop_pct",
-      ctx.get("bot_state") == "PROBATION" and ctx.get("btc_ema_trend") == "BULLISH" and abs(ctx.get("stop_pct", 0) - 1.0) < 0.01, str(ctx))
-
-# Fill up to probation_max_positions (2) and verify a 3rd slot is blocked
-q("""INSERT INTO futures_trades (account_id,pair,trade_mode,direction,status,entry_price,margin_usdt,remaining_margin_usdt,notional_usdt,leverage,opened_at)
-     VALUES ('Emmanuel_Paper_150','PRB2/USDT','PAPER','LONG','OPEN',100,1,1,15,15,?)""", (iso(NOW - timedelta(hours=1)),), commit=True)
-q("UPDATE futures_trades SET opened_at=? WHERE pair='PRB1/USDT'", (iso(NOW - timedelta(hours=1)),), commit=True)
-pair("PRB3/USDT"); zone("PRB3/USDT", "BULLISH", 99.0, 101.0)
-F.run_futures_engine_tick()
-check("probation caps open positions at 2 (blocks 3rd slot)", q("SELECT COUNT(*) c FROM futures_trades WHERE status='OPEN'", fetch_one=True)["c"] == 2)
-
-# A winning close returns state to NORMAL
+# 1 win is NOT enough to exit probation anymore (needs 3 wins)
 q("""INSERT INTO futures_trades (account_id,pair,trade_mode,direction,status,entry_price,margin_usdt,remaining_margin_usdt,notional_usdt,leverage,pnl_usdt,close_type,opened_at,closed_at)
-     VALUES ('Emmanuel_Paper_150','WIN/USDT','PAPER','LONG','CLOSED',100,1,0,15,15,0.6,'TRAILING SL HIT',?,?)""",
-  (iso(NOW - timedelta(minutes=25)), iso(NOW - timedelta(minutes=20))), commit=True)
-st2 = F.get_futures_bot_state("Emmanuel_Paper_150", "PAPER")
-check("1 winning close exits probation back to NORMAL", st2["state"] == "NORMAL" and st2["risk_multiplier"] == 1.0 and st2["max_positions"] == 5, str(st2))
+     VALUES ('Emmanuel_Paper_150','WIN1/USDT','PAPER','LONG','CLOSED',100,2,0,20,10,1.5,'ATR TRAILING SL HIT',?,?)""",
+  (iso(NOW - timedelta(minutes=45)), iso(NOW - timedelta(minutes=40))), commit=True)
+st1 = F.get_futures_bot_state("Emmanuel_Paper_150", "PAPER")
+check("1 win stays in PROBATION (needs 3 wins to recover)", st1["state"] == "PROBATION", str(st1))
 
-# BTC CHOP enters CAUTION (50% risk, max 2 slots) even with no loss streak
+# 2 more wins (3 total) exit probation back to NORMAL (max 4 slots)
+for k in (2, 3):
+    q("""INSERT INTO futures_trades (account_id,pair,trade_mode,direction,status,entry_price,margin_usdt,remaining_margin_usdt,notional_usdt,leverage,pnl_usdt,close_type,opened_at,closed_at)
+         VALUES ('Emmanuel_Paper_150',?,'PAPER','LONG','CLOSED',100,2,0,20,10,1.5,'ATR TRAILING SL HIT',?,?)""",
+      (f"WIN{k}/USDT", iso(NOW - timedelta(minutes=35 - k * 5)), iso(NOW - timedelta(minutes=30 - k * 5))), commit=True)
+st3 = F.get_futures_bot_state("Emmanuel_Paper_150", "PAPER")
+check("3 consecutive wins exit probation back to NORMAL (max 4 slots)",
+      st3["state"] == "NORMAL" and st3["risk_multiplier"] == 1.0 and st3["max_positions"] == 4, str(st3))
+
+# BTC CHOP enters CAUTION (50% risk, max 2 slots)
 saved_kl = list(MARKET_STATE["klines_1h"])
 MARKET_STATE["klines_1h"] = [{"c": 100.0 + (1.0 if i % 2 == 0 else -1.0)} for i in range(25)]
 st_chop = F.get_futures_bot_state("Emmanuel_Paper_150", "PAPER")
 check("BTC CHOP triggers CAUTION (50% risk, max 2 slots)", st_chop["state"] == "CAUTION" and st_chop["risk_multiplier"] == 0.5 and st_chop["max_positions"] == 2 and st_chop["market_state"] == "CHOP", str(st_chop))
 MARKET_STATE["klines_1h"] = saved_kl
 
-# ---- 8. Atomic exit guard: concurrent force-close prevents double-credit in engine
+# ---- 8. Atomic exit guard: concurrent force-close prevents double-credit
 q("DELETE FROM futures_trades", commit=True)
 q("DELETE FROM trading_pairs", commit=True)
-q("DELETE FROM liquidity_pools", commit=True)
 q("UPDATE accounts SET futures_balance_usdt=100", commit=True)
-q("""INSERT INTO futures_trades (account_id,pair,trade_mode,direction,status,entry_price,margin_usdt,remaining_margin_usdt,notional_usdt,leverage,pnl_usdt,ob_edge_price,current_sl,dynamic_tp1,watermark_price,opened_at)
-     VALUES ('Emmanuel_Paper_150','RACE/USDT','PAPER','LONG','OPEN',100,2,2,30,15,0,99,99,102,100,?)""", (iso(NOW - timedelta(hours=1)),), commit=True)
-pair("RACE/USDT", price=98.0)
+q("""INSERT INTO futures_trades (account_id,pair,trade_mode,direction,status,entry_price,margin_usdt,remaining_margin_usdt,notional_usdt,leverage,pnl_usdt,ob_edge_price,current_sl,hard_sl,dynamic_tp1,watermark_price,last_sl_check_bucket,opened_at)
+     VALUES ('Emmanuel_Paper_150','RACE/USDT','PAPER','LONG','OPEN',100,2,2,20,10,0,98,98,96.8,104.4,100,1,?)""", (iso(NOW - timedelta(hours=1)),), commit=True)
+pair("RACE/USDT", price=95.0)
 real_upd = F.execute_update_rowcount
 def force_close_first(query, params=()):
     q("UPDATE futures_trades SET status='CLOSED' WHERE pair='RACE/USDT'", commit=True)

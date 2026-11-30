@@ -26,8 +26,8 @@ B._apply_kline({"t": 1000, "o": 1, "h": 2, "l": 0.5, "c": 1.5, "v": 10})
 B._apply_kline({"t": 1000, "o": 1, "h": 3, "l": 0.5, "c": 2.5, "v": 20})
 B._apply_kline({"t": 2000, "o": 2.5, "h": 3, "l": 2, "c": 2.7, "v": 5})
 check("kline update replaces the forming candle, new candle appends", len(MS["klines_1h"]) == 2 and MS["klines_1h"][0]["h"] == 3 and MS["btc_price"] == 2.7)
-for i in range(100): B._apply_kline({"t": 3000 + i, "o": 1, "h": 1, "l": 1, "c": 1, "v": 1})
-check("kline list capped at 60", len(MS["klines_1h"]) == 60)
+for i in range(300): B._apply_kline({"t": 3000 + i, "o": 1, "h": 1, "l": 1, "c": 1, "v": 1})
+check("kline list capped at 250 (supports EMA200)", len(MS["klines_1h"]) == 250)
 
 # ---------------- freshness
 MS["live_prices"]["AAA/USDT"] = 12.5
