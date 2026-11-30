@@ -132,12 +132,17 @@ check("Spot HARD SL closes immediately intra-candle on flash crash", fc["status"
 check("HARD SL credits proceeds minus fee", abs((cash() - b1) - (0.20 * 92.5 * (1 - 0.001))) < 1e-9)
 q("DELETE FROM spot_trades", commit=True)
 
-# ---------------- 6. Macro Bear-Flip Exit protects capital when BTC flips bearish!
+# ---------------- 6. BTC Macro Bear-Flip Exit is disabled by default (bags manage own SL/TP), opt-in via flag
 pair("BEAR/USDT", price=99.0, atr=1.5)
 bid = old_open("BEAR/USDT", entry=100.0, qty=0.20, tp=108.0, sl=95.0, hard_sl=92.0, bucket=701, opened=NOW)
 regime("BTC/USDT", spread=-1.2, adx=28.0, ema21=96.0, ema50=98.0, ema200=99.2, reg="TRENDING")
 S.run_spot_scalper_tick()
-check("BTC macro bear-flip closes open Spot bag to protect capital",
+check("BTC macro bear-flip does NOT force-close open Spot bag when macro_bear_exit_enabled is False",
+      q("SELECT status s FROM spot_trades WHERE id=?", (bid,), fetch_one=True)["s"] == "OPEN")
+S.MACRO_BEAR_EXIT_ENABLED = True
+S.run_spot_scalper_tick()
+S.MACRO_BEAR_EXIT_ENABLED = False
+check("BTC macro bear-flip closes open Spot bag only when macro_bear_exit_enabled is True",
       q("SELECT status s FROM spot_trades WHERE id=?", (bid,), fetch_one=True)["s"] == "CLOSED" and
       q("SELECT COUNT(*) c FROM logs WHERE message LIKE '%MACRO BEAR EXIT%'", fetch_one=True)["c"] >= 1)
 # Restore BTC bull macro

@@ -36,6 +36,7 @@ USE_MACRO_BREAKOUT_STRATEGY = bool(SPOT_CONFIG.get("use_macro_breakout_strategy"
 MIN_BTC_MACRO_SPREAD_PCT = float(SPOT_CONFIG.get("min_btc_macro_spread_pct", 1.8))
 MIN_COIN_MACRO_SPREAD_PCT = float(SPOT_CONFIG.get("min_coin_macro_spread_pct", 1.8))
 MIN_ADX = float(SPOT_CONFIG.get("min_adx", 25.0))
+MACRO_BEAR_EXIT_ENABLED = bool(SPOT_CONFIG.get("macro_bear_exit_enabled", False))
 MACRO_FLIP_EXIT_SPREAD_PCT = float(SPOT_CONFIG.get("macro_flip_exit_spread_pct", -0.5))
 SL_ATR_MULTIPLIER = float(SPOT_CONFIG.get("sl_atr_multiplier", 2.5))
 MIN_STOP_PCT = float(SPOT_CONFIG.get("min_stop_pct", 2.5))
@@ -422,7 +423,7 @@ def run_spot_scalper_tick() -> str:
 
             if is_halted:
                 close_reason = "MACRO HALT (Flattened)"
-            elif USE_MACRO_BREAKOUT_STRATEGY and btc_macro.get("bearish_exit"):
+            elif USE_MACRO_BREAKOUT_STRATEGY and MACRO_BEAR_EXIT_ENABLED and btc_macro.get("bearish_exit"):
                 close_reason = "MACRO BEAR EXIT (Capital Protected)"
             elif hit_hard_sl:
                 close_reason = "HARD SL (Emergency Circuit Breaker)"

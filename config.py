@@ -63,7 +63,8 @@ SPOT_CONFIG = {
     "min_btc_macro_spread_pct": 1.8, # Require BTC 1h EMA50 > EMA200 by >= 1.8%
     "min_coin_macro_spread_pct": 1.8,# Require Coin 1h EMA50 > EMA200 by >= 1.8%
     "min_adx": 25.0,                 # Require real directional conviction (ADX14 >= 25)
-    "macro_flip_exit_spread_pct": -0.5, # Exit open spot bags if BTC macro flips bearish
+    "macro_bear_exit_enabled": False, # Do not force-close open spot bags when BTC flips bearish (each bag manages its own SL/TP)
+    "macro_flip_exit_spread_pct": -0.5, # Threshold used only if macro_bear_exit_enabled is True
     "sl_atr_multiplier": 2.5,        # Structural SL = max(min_stop_pct, 2.5 * 1h ATR)
     "min_stop_pct": 2.5,
     "max_stop_pct": 7.0,

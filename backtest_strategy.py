@@ -275,7 +275,11 @@ def run_backtest(
     for i in range(210, len(btc_klines) - 1):
         b_spread = (be50[i] - be200[i]) / be200[i] * 100.0 if be200[i] > 0 else 0.0
         btc_bull = b_spread >= spread_min and be21[i] > be50[i] and badx[i] >= adx_min
-        btc_exit = b_spread < float(SPOT_CONFIG["macro_flip_exit_spread_pct"]) and be21[i] < be50[i]
+        btc_exit = (
+            bool(SPOT_CONFIG.get("macro_bear_exit_enabled", False))
+            and b_spread < float(SPOT_CONFIG["macro_flip_exit_spread_pct"])
+            and be21[i] < be50[i]
+        )
 
         for sym in list(s_pos.keys()):
             pos = s_pos[sym]
