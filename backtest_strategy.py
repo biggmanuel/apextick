@@ -15,7 +15,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from config import FUTURES_CONFIG, SPOT_CONFIG
+from config import FUTURES_CONFIG, SPOT_CONFIG, REGIME_CONFIG
 from regime_manager import compute_ema_series, compute_rsi_series
 
 DEFAULT_SYMBOLS = [
@@ -104,10 +104,19 @@ def run_backtest(
     alt_klines: dict[str, list],
     spread_min: float | None = None,
     adx_min: float | None = None,
+    pause_on_btc_chop: bool | None = None,
+    throttle_on_btc_chop: bool | None = None,
 ) -> dict:
-    """Runs zero-lookahead portfolio backtests for both Futures and Spot on preloaded 1h candles."""
+    """Runs zero-lookahead portfolio backtests for both Futures and Spot on preloaded 1h candles.
+
+    Futures now mirrors live chop handling:
+      - pause_on_btc_chop: hard-skip new entries while Kaufman ER labels BTC as CHOP
+      - throttle_on_btc_chop: when pause is off, CHOP uses CAUTION risk/slots
+    """
     spread_min = float(FUTURES_CONFIG["min_btc_macro_spread_pct"] if spread_min is None else spread_min)
     adx_min = float(FUTURES_CONFIG["min_adx"] if adx_min is None else adx_min)
+    pause_chop = bool(FUTURES_CONFIG.get("pause_on_btc_chop", True) if pause_on_btc_chop is None else pause_on_btc_chop)
+    throttle_chop = bool(FUTURES_CONFIG.get("throttle_on_btc_chop", True) if throttle_on_btc_chop is None else throttle_on_btc_chop)
 
     bc = [x[4] for x in btc_klines]
     be9 = compute_ema_series(bc, 9)
@@ -115,6 +124,35 @@ def run_backtest(
     be50 = compute_ema_series(bc, 50)
     be200 = compute_ema_series(bc, 200)
     badx = _adx_series(btc_klines, 14)
+
+    # Precompute BTC market state per bar (same rules as classify_btc_market_state, O(n)).
+    er_lookback = max(2, int(REGIME_CONFIG.get("er_lookback_candles", 12)))
+    er_chop = float(REGIME_CONFIG.get("er_chop_threshold", 0.25))
+    shock_4h = float(REGIME_CONFIG.get("shock_4h_move_pct", 3.5))
+    btc_state = ["TREND"] * len(btc_klines)
+    chop_hours = trend_hours = shock_hours = 0
+    for i in range(max(210, er_lookback), len(btc_klines)):
+        c_now = bc[i]
+        c_4h = bc[i - 4] if i >= 4 else bc[0]
+        pct_4h = ((c_now - c_4h) / c_4h) * 100.0 if c_4h > 0 else 0.0
+        window = bc[i - er_lookback : i + 1]
+        net_move = abs(window[-1] - window[0])
+        path_len = sum(abs(window[j] - window[j - 1]) for j in range(1, len(window)))
+        er = (net_move / path_len) if path_len > 0 else 0.0
+        if abs(pct_4h) >= shock_4h:
+            state = "SHOCK"
+        elif er < er_chop:
+            state = "CHOP"
+        else:
+            state = "TREND"
+        btc_state[i] = state
+        if i < len(btc_klines) - 1:  # match eval loop range stats
+            if state == "CHOP":
+                chop_hours += 1
+            elif state == "SHOCK":
+                shock_hours += 1
+            else:
+                trend_hours += 1
 
     data = {}
     for sym, k in alt_klines.items():
@@ -136,8 +174,10 @@ def run_backtest(
     f_fee = float(FUTURES_CONFIG["fee_pct"]) / 100.0
     f_slip = float(FUTURES_CONFIG["paper_slippage_pct"]) / 100.0
     lev = int(FUTURES_CONFIG["leverage"])
-    f_max_pos = int(FUTURES_CONFIG["max_open_positions"])
-    f_risk_pct = float(FUTURES_CONFIG["risk_per_trade_pct"]) / 100.0
+    f_max_pos_normal = int(FUTURES_CONFIG["max_open_positions"])
+    f_max_pos_caution = max(1, min(int(FUTURES_CONFIG.get("caution_max_positions", 2)), f_max_pos_normal))
+    f_risk_pct_normal = float(FUTURES_CONFIG["risk_per_trade_pct"]) / 100.0
+    f_risk_pct_caution = f_risk_pct_normal * float(FUTURES_CONFIG.get("caution_risk_multiplier", 0.50))
     f_eq = float(FUTURES_CONFIG["capital_cap_usdt"])
     f_start = f_eq
     f_peak = f_eq
@@ -145,11 +185,27 @@ def run_backtest(
     f_pos = {}
     f_cd = {}
     f_trades = []
+    entries_total = 0
+    entries_in_chop = 0
+    entries_blocked_by_pause = 0
+    macro_on_hours = 0
+    macro_on_but_chop_hours = 0
 
     for i in range(210, len(btc_klines) - 1):
         b_spread = (be50[i] - be200[i]) / be200[i] * 100.0 if be200[i] > 0 else 0.0
         btc_bull = b_spread >= spread_min and be9[i] > be21[i] > be50[i] and badx[i] >= adx_min
         btc_bear = b_spread <= -spread_min and be9[i] < be21[i] < be50[i] and badx[i] >= adx_min
+        m_state = btc_state[i]
+        in_chop = m_state == "CHOP"
+        if btc_bull or btc_bear:
+            macro_on_hours += 1
+            if in_chop:
+                macro_on_but_chop_hours += 1
+
+        # CAUTION throttle when pause is off and BTC is CHOP/SHOCK
+        caution = (in_chop and throttle_chop) or (m_state == "SHOCK" and bool(FUTURES_CONFIG.get("throttle_on_btc_shock", True)))
+        f_max_pos = f_max_pos_caution if caution else f_max_pos_normal
+        f_risk_pct = f_risk_pct_caution if caution else f_risk_pct_normal
 
         for sym in list(f_pos.keys()):
             pos = f_pos[sym]
@@ -213,6 +269,10 @@ def run_backtest(
                 f_peak = max(f_peak, f_eq)
                 f_max_dd = min(f_max_dd, (f_eq - f_peak) / f_peak * 100.0)
 
+        if pause_chop and in_chop:
+            if btc_bull or btc_bear:
+                entries_blocked_by_pause += 1
+            continue
         if len(f_pos) >= f_max_pos or (not btc_bull and not btc_bear):
             continue
         cands = []
@@ -259,6 +319,9 @@ def run_backtest(
                 "dir": dr, "ep": ep, "sl": sl, "hsl": hsl, "tp1": tp1, "tp2": tp2,
                 "orig": margin, "rem": margin, "banked": -ef, "tp1_hit": False, "tp2_hit": False, "wm": ep, "bar": i,
             }
+            entries_total += 1
+            if in_chop:
+                entries_in_chop += 1
 
     # --- 2. SPOT PORTFOLIO ---
     s_fee = float(SPOT_CONFIG["fee_pct"]) / 100.0
@@ -370,10 +433,30 @@ def run_backtest(
             "max_dd_pct": round(mdd, 2),
         }
 
+    regime_hours = max(chop_hours + trend_hours + shock_hours, 1)
     return {
         "futures": _stats(f_trades, f_start, f_eq, f_max_dd),
         "spot": _stats(s_trades, s_start, s_eq, s_max_dd),
         "combined_return_pct": round(((f_eq + s_eq) - (f_start + s_start)) / (f_start + s_start) * 100.0, 2),
+        "settings": {
+            "spread_min": spread_min,
+            "adx_min": adx_min,
+            "pause_on_btc_chop": pause_chop,
+            "throttle_on_btc_chop": throttle_chop,
+        },
+        "regime": {
+            "chop_hours": chop_hours,
+            "trend_hours": trend_hours,
+            "shock_hours": shock_hours,
+            "chop_pct": round(chop_hours / regime_hours * 100.0, 1),
+            "macro_on_hours": macro_on_hours,
+            "macro_on_but_chop_hours": macro_on_but_chop_hours,
+        },
+        "futures_entries": {
+            "total": entries_total,
+            "in_chop": entries_in_chop,
+            "blocked_by_pause": entries_blocked_by_pause,
+        },
     }
 
 
@@ -382,12 +465,18 @@ def main():
     parser.add_argument("--days", type=int, default=180)
     parser.add_argument("--spread", type=float, default=None)
     parser.add_argument("--adx", type=float, default=None)
+    parser.add_argument("--pause-chop", dest="pause_chop", type=str, default=None,
+                        help="true/false override for pause_on_btc_chop")
     args = parser.parse_args()
+
+    pause = None
+    if args.pause_chop is not None:
+        pause = args.pause_chop.strip().lower() in ("1", "true", "yes", "on")
 
     print(f"Loading {args.days}d 1h Binance candles for BTC + {len(DEFAULT_SYMBOLS)} alts...")
     btc = fetch_klines("BTCUSDT", "1h", args.days)
     alts = {s: fetch_klines(s, "1h", args.days) for s in DEFAULT_SYMBOLS}
-    res = run_backtest(btc, alts, spread_min=args.spread, adx_min=args.adx)
+    res = run_backtest(btc, alts, spread_min=args.spread, adx_min=args.adx, pause_on_btc_chop=pause)
     print(json.dumps(res, indent=2))
 
 
