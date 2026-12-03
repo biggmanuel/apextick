@@ -106,7 +106,7 @@ FUTURES_CONFIG = {
     "use_mtf_trend_strategy": True,
     "min_btc_macro_spread_pct": 1.8, # Require |(BTC EMA50 - EMA200)/EMA200| >= 1.8%
     "min_coin_macro_spread_pct": 1.8,# Require |(Coin EMA50 - EMA200)/EMA200| >= 1.8%
-    "min_adx": 25.0,                 # Wilder ADX14 >= 25 on both BTC and coin (skips chop!)
+    "min_adx": 20.0,                 # Futures-only: ADX14 >= 20 (more pullback entries inside real trends; Spot stays at 25)
     "sl_atr_multiplier": 1.8,        # Pullback SL = max(1.5%, 1.8 * 1h ATR)
     "breakout_sl_atr_multiplier": 2.0,# Breakout SL = max(1.8%, 2.0 * 1h ATR)
     "hard_sl_multiplier": 1.6,       # Emergency intra-candle hard SL = 1.6x SL distance
