@@ -21,6 +21,11 @@ def pair(p, price=100.0, atr=1.2):
       (p, "ACTIVE", 1, 1, price, 1e9, atr, iso(NOW)), commit=True)
     MS["live_prices"][p] = price
 
+def zone(p, direction="BULLISH", bottom=98.0, top=101.0, status="PENDING", ptype="ORDER_BLOCK"):
+    """Market-structure zone required for Futures entries when require_market_structure=True."""
+    q("INSERT INTO liquidity_pools (pair,pool_type,direction,top_price,bottom_price,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+      (p, ptype, direction, top, bottom, status, iso(NOW), iso(NOW)), commit=True)
+
 def regime(p, spread=2.5, adx=30.0, ema9=101.0, ema21=100.0, ema50=98.0, ema200=95.6,
            rsi14=60.0, prev_rsi14=55.0, hi24=99.5, lo24=94.0, atr=1.2, reg="TRENDING"):
     q("""INSERT OR REPLACE INTO market_regimes
@@ -52,6 +57,7 @@ orig_bucket = F.current_candle_bucket
 F.current_candle_bucket = lambda sec=900: 500
 pair("AAA/USDT", price=100.0, atr=1.2)
 regime("AAA/USDT", spread=2.5, adx=30.0, hi24=99.5, lo24=95.0, atr=1.2)
+zone("AAA/USDT", "BULLISH", 98.0, 101.0)  # structure gate + structural SL at 98
 b0 = cash(); F.run_futures_engine_tick()
 t = q("SELECT * FROM futures_trades WHERE status='OPEN'", fetch_one=True)
 check("LONG entry fills 0.05% WORSE than the quote (100.05)", t is not None and abs(t["entry_price"] - 100.05) < 1e-9, f"{t and t['entry_price']}")

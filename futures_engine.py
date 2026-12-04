@@ -55,6 +55,8 @@ PAUSE_ON_BTC_CHOP = bool(FUTURES_CONFIG.get("pause_on_btc_chop", True))
 BLOCK_IF_HELD_IN_SPOT = bool(FUTURES_CONFIG.get("block_if_held_in_spot", True))
 POWDER_KEG_SCORE_BONUS = float(FUTURES_CONFIG.get("powder_keg_score_bonus", 10.0))
 SMC_CONFLUENCE_BONUS = float(FUTURES_CONFIG.get("smc_confluence_bonus", 5.0))
+REQUIRE_MARKET_STRUCTURE = bool(FUTURES_CONFIG.get("require_market_structure", True))
+STRUCTURE_STOP_PREFERRED = bool(FUTURES_CONFIG.get("structure_stop_preferred", True))
 
 # --- SELF-AWARENESS: PROBATION & REGIME CAUTION ---
 PROBATION_LOSS_STREAK = FUTURES_CONFIG.get("probation_loss_streak", 3)
@@ -220,9 +222,11 @@ def evaluate_futures_setup(
     oi_spot_ratio: float = 0.0,
 ) -> dict | None:
     """
-    Evaluates one altcoin's 1h chart metrics against the backtest-verified MTF strategy:
+    Evaluates one altcoin's 1h chart metrics against the MTF + market-structure strategy:
       - Setup A (PB): Macro + 1h EMA9/21/50 trend alignment + ADX >= MIN_ADX + pullback to EMA21 + reversal bar.
       - Setup B (BRK): Macro + 1h EMA21/50 trend alignment + ADX >= MIN_ADX + 24h high/low breakout.
+      - Structure gate (default ON): price must sit in a matching OB/FVG (BULLISH for LONG, BEARISH for SHORT).
+        When structure_stop_preferred, SL/TP are anchored to the zone edge (structural stop).
     Returns a candidate dict with direction, setup_type, sl, hard_sl, tp1, tp2, score, reason, or None.
     """
     btc_dir = btc_macro.get("direction", "NEUTRAL")
@@ -312,13 +316,25 @@ def evaluate_futures_setup(
     if not setup_type or not target_dir or sl_dist <= 0:
         return None
 
+    # Market structure gate: aligned OB/FVG at price (main filter alongside MTF).
+    smc_ok, smc_reason, ob_edge = check_micro_structure(pair, current_price, target_dir)
+    if REQUIRE_MARKET_STRUCTURE and not smc_ok:
+        return None
+
+    used_structure_stop = False
+    if smc_ok and STRUCTURE_STOP_PREFERRED and ob_edge > 0:
+        struct_dist = abs(current_price - float(ob_edge))
+        if struct_dist > 0:
+            sl_dist = struct_dist
+            used_structure_stop = True
+
     if target_dir == "LONG":
-        sl_px = current_price - sl_dist
+        sl_px = current_price - sl_dist if not used_structure_stop else float(ob_edge)
         hard_sl_px = current_price - (sl_dist * HARD_SL_MULTIPLIER)
         tp1_px = current_price + (sl_dist * tp1_mult)
         tp2_px = current_price + (sl_dist * tp2_mult)
     else:
-        sl_px = current_price + sl_dist
+        sl_px = current_price + sl_dist if not used_structure_stop else float(ob_edge)
         hard_sl_px = current_price + (sl_dist * HARD_SL_MULTIPLIER)
         tp1_px = current_price - (sl_dist * tp1_mult)
         tp2_px = current_price - (sl_dist * tp2_mult)
@@ -330,8 +346,6 @@ def evaluate_futures_setup(
     )
     if powder_keg_hit:
         score += POWDER_KEG_SCORE_BONUS
-
-    smc_ok, smc_reason, _ = check_micro_structure(pair, current_price, target_dir)
     if smc_ok:
         score += SMC_CONFLUENCE_BONUS
 
@@ -339,7 +353,12 @@ def evaluate_futures_setup(
     if powder_keg_hit:
         tags.append(f"PowderKeg(OI/Spot={oi_spot_ratio:.1f}x)")
     if smc_ok:
-        tags.append("SMC_Confluence")
+        tags.append("STRUCTURE" if REQUIRE_MARKET_STRUCTURE else "SMC_Confluence")
+        if used_structure_stop:
+            tags.append("StructSL")
+        # Keep a short zone hint for logs/dashboard (reason string is truncated in UI sometimes)
+        zone_hint = smc_reason.split("|")[0].strip() if smc_reason else "zone"
+        tags.append(zone_hint)
 
     return {
         "pair": pair,
@@ -358,6 +377,8 @@ def evaluate_futures_setup(
         "oi_spot_ratio": oi_spot_ratio,
         "powder_keg": powder_keg_hit,
         "smc_confluence": smc_ok,
+        "structure_stop": used_structure_stop,
+        "ob_edge": float(ob_edge) if smc_ok and ob_edge else 0.0,
         "reason": " | ".join(tags),
     }
 
@@ -987,7 +1008,8 @@ def run_futures_engine_tick() -> str:
                     oi_spot_ratio=oi_ratio,
                 )
                 if not cand:
-                    _note_skip("no_mtf_setup", pair)
+                    # Covers missing trend/breakout AND missing market-structure zone when required.
+                    _note_skip("no_trend_structure_setup", pair)
                     continue
                 candidates.append(cand)
             else:
@@ -1118,6 +1140,8 @@ def run_futures_engine_tick() -> str:
             "coin_adx14": chosen["adx14"],
             "powder_keg": chosen["powder_keg"],
             "smc_confluence": chosen["smc_confluence"],
+            "structure_stop": bool(chosen.get("structure_stop")),
+            "require_market_structure": REQUIRE_MARKET_STRUCTURE,
             "btc_market_state": bot_state["market_state"],
             "btc_efficiency_ratio": bot_state["efficiency_ratio"],
             "bot_state": bot_state["state"],

@@ -116,6 +116,10 @@ FUTURES_CONFIG = {
     "block_if_held_in_spot": True,   # Cross-engine guard: don't double-expose same coin
     "powder_keg_score_bonus": 10.0,  # Priority boost when oi_spot_ratio >= POWDER_KEG min
     "smc_confluence_bonus": 5.0,     # Priority boost when an aligned SMC zone is at price
+    # Market structure is a hard gate (not just a score bonus): MTF trend/breakout
+    # may fire only when price is inside a matching OB/FVG. Stop prefers the zone edge.
+    "require_market_structure": True,
+    "structure_stop_preferred": True,
 
     # --- Risk Controls ---
     "min_stop_pct": 1.5,             # Raised from 0.5% -> 1.5% to stop intra-candle wick slaughter

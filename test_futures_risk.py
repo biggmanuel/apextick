@@ -73,6 +73,31 @@ check("LONG does not use BEARISH zone", not ok, reason)
 ok, reason, _ = F.check_micro_structure("AAA/USDT", 50.0, "LONG")
 check("price far from any zone -> no_zone_at_price", (not ok) and reason == "no_zone_at_price", reason)
 
+# ---- 1b. Market structure is required for MTF entries (trend alone is not enough)
+btc_macro = {"direction": "BULLISH", "ema_spread_pct": 2.6, "adx14": 31.0}
+# Valid breakout regime at price > 24h high, but NO zone on this pair
+pair("NOSMC/USDT", price=103.5, atr=1.2)
+regime("NOSMC/USDT", spread=2.8, adx=32.0, ema9=103.0, ema21=101.5, ema50=99.0, ema200=96.3,
+       rsi14=60.0, prev_rsi14=55.0, hi24=103.0, lo24=97.0, last_open=102.4, last_close=103.5)
+cand_none = F.evaluate_futures_setup(
+    "NOSMC/USDT", 103.5, 1.2,
+    q("SELECT * FROM market_regimes WHERE pair='NOSMC/USDT'", fetch_one=True),
+    btc_macro, oi_spot_ratio=6.0,
+)
+check("MTF breakout WITHOUT structure zone is rejected", cand_none is None)
+
+zone("NOSMC/USDT", "BULLISH", 101.0, 104.0)
+cand_ok = F.evaluate_futures_setup(
+    "NOSMC/USDT", 103.5, 1.2,
+    q("SELECT * FROM market_regimes WHERE pair='NOSMC/USDT'", fetch_one=True),
+    btc_macro, oi_spot_ratio=6.0,
+)
+check("MTF breakout WITH matching OB/FVG is accepted",
+      cand_ok is not None and cand_ok["setup_type"] == "BRK" and cand_ok["smc_confluence"] is True, str(cand_ok))
+check("preferred stop is the structure zone edge",
+      cand_ok is not None and cand_ok.get("structure_stop") is True and abs(cand_ok["sl"] - 101.0) < 1e-9,
+      str(cand_ok and cand_ok.get("sl")))
+
 # ---- 2. account cooldown & 4h pair stop cooldown
 q("""INSERT INTO futures_trades (account_id,pair,trade_mode,direction,status,entry_price,margin_usdt,remaining_margin_usdt,notional_usdt,leverage,opened_at)
      VALUES ('Emmanuel_Paper_150','OLD/USDT','PAPER','SHORT','OPEN',1,2,2,20,10,?)""", (iso(NOW - timedelta(hours=9)),), commit=True)
@@ -138,8 +163,12 @@ if t:
     check("entry fee booked on the trade (pnl_usdt = -fee)", abs(t["pnl_usdt"] + entry_fee) < 1e-9, f"{t['pnl_usdt']:.4f}")
     check("balance dropped by margin + entry fee", abs((b0 - bal()) - (t["margin_usdt"] + entry_fee)) < 1e-9, f"{b0-bal():.4f}")
     ctx = json.loads(t["entry_context"])
-    check("entry_context records MTF setup metadata (BRK, adx, powder_keg, smc_confluence)",
-          ctx.get("setup_type") == "BRK" and ctx.get("smc_confluence") is True and ctx.get("powder_keg") is True, str(ctx))
+    check("entry_context records MTF + structure metadata (BRK, smc, structure_stop)",
+          ctx.get("setup_type") == "BRK" and ctx.get("smc_confluence") is True
+          and ctx.get("powder_keg") is True and ctx.get("structure_stop") is True
+          and ctx.get("require_market_structure") is True, str(ctx))
+    check("structural stop uses zone edge (BRK1 bottom 101.0)",
+          abs(float(t["current_sl"]) - 101.0) < 1e-9, f"sl={t['current_sl']}")
 
 # ---- 4. second tick: account cooldown blocks another entry
 F.run_futures_engine_tick()
