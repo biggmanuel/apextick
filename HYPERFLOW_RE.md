@@ -120,9 +120,48 @@ loop_seconds: 1             # manage like a scalp
 
 ---
 
-## 6. Open questions (still hunting)
-1. Exact entry formula (pressure thresholds, filters, coin universe)  
-2. Exact candle interval / OHLC rule for `CANDLE_SL`  
-3. Whether PEAK levels are fixed % or ATR-scaled  
-4. Per-account sizing curve inside legacy  
-5. Spot bag hard rules (max bags, max DD, re-entry)  
+## 6. Entry hunt (all protocols + admin/manual) — 2026-12-04
+
+Sample: last **100** futures closes from dashboard.  
+Candle-matched: **46** (Binance spot 1m/5m). **54** skipped — mostly **futures-only** tickers with no spot klines (`EVAA`, `FIGHT`, `FARTCOIN`, `VVV`, …).  
+Admin rows rarely candle-matched (they cluster on those exotic perps). Manual/bot on liquid alts did.
+
+### Direction
+- **~94% SHORT** in this window (all sources).
+
+### Dominant pattern on matched SHORTs (not C2)
+**C2 (reject close back below EMA21) matched ~0% of HF shorts.**
+
+Observed instead — **“short the bounce inside a 5m downtrend”**:
+
+| Feature at entry | Prevalence (SHORTs) | Notes |
+|---|---:|---|
+| Price **above** 1m EMA21 | **~88%** | bounce / extension, not already broken down |
+| Extension above EMA21 ≥ **0.3%** | **~80%** | among those, very high WR in this sample |
+| 1m EMA stack bearish (9<21<50) | **~68%** | |
+| **5m** EMA stack bearish | **~76–91%** (bot) | strongest higher-TF filter |
+| Prior 1m candle **green** | **~53–56%** | bounce bar into the short |
+| 5m RSI | often **~35–40** (bot) | sell-side pressure regime |
+| Recent 1h move on 5m | often **negative** (~`-1%`) | already in a slide |
+
+**Working hypothesis H2 (all sources on matched liquid pairs):**  
+`SHORT` when **5m trend/stack is bearish** AND **price is extended above 1m EMA21 (≥ ~0.3%)** (fade the bounce).  
+In this 46-trade matched set, H2 hit **n=26 with 100% WR** — treat as **directional clue**, not proof (small sample, winner-heavy tape, selection bias).
+
+### By protocol (matched only)
+- **`future_protocol4`**: most matched volume; same bounce-fade shape; bot WR high in sample  
+- **`future_protocol3`**: more often already weak/dumping (lower RSI); still 5m bear stack  
+- **`future_legacy`**: few matched in this 100; lifetime still best PnL — need deeper history  
+
+### Admin / manual
+- Include in research as requested.  
+- **Manual** on matched set: often extreme moves / longer holds; not the pure scalp template.  
+- **Admin copy/peak**: many fills on non-spot symbols → need **futures klines** next (fapi / vision futures) to study them properly.  
+
+### Still open
+1. Full entry formula (exact thresholds, coin universe, funding/OI filters)  
+2. Futures-only symbol tape (majority of recent names)  
+3. Exact `CANDLE_SL` interval rule  
+4. Whether PEAK levels are fixed % or ATR-scaled  
+5. Spot bag hard rules  
+6. Longer history than last-100 window  
