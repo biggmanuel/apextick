@@ -148,6 +148,16 @@ Observed instead — **“short the bounce inside a 5m downtrend”**:
 `SHORT` when **5m trend/stack is bearish** AND **price is extended above 1m EMA21 (≥ ~0.3%)** (fade the bounce).  
 In this 46-trade matched set, H2 hit **n=26 with 100% WR** — treat as **directional clue**, not proof (small sample, winner-heavy tape, selection bias).
 
+### Backtest of bounce-fade (2026-12-04) — NOT profitable for us
+Same `LEGACY_SCALP` exits, `$5` margin, liquid `DEFAULT_SYMBOLS` only:
+
+| Setup | WR | PF | 60d return |
+|---|---:|---:|---:|
+| H1–H5 on **5m** | ~14–17% | **0.59–0.83** | **`-28%` to `-50%`** |
+| H1–H5 on **15m** | ~19–21% | **0.75–0.91** | **`-15%` to `-32%`** |
+
+**Verdict:** observational pattern ≠ mechanical edge on our universe. Missing filters / futures-only coins / sub-minute timing still open. **Do not implement.**
+
 ### By protocol (matched only)
 - **`future_protocol4`**: most matched volume; same bounce-fade shape; bot WR high in sample  
 - **`future_protocol3`**: more often already weak/dumping (lower RSI); still 5m bear stack  
