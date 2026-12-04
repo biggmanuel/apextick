@@ -141,6 +141,43 @@ FUTURES_CONFIG = {
     "throttle_on_btc_shock": True,        # Enter CAUTION when BTC 4h move is a shock
 }
 
+# --- HYPERFLOW future_legacy CLONE (paper experiment; OFF by default) ---
+# See HYPERFLOW_RE.md. No memecoins, no admin/copy. Does not replace MTF engines until enabled.
+LEGACY_SCALP_CONFIG = {
+    "enabled": False,                    # Master switch — keep False until paper soak
+    "protocol_target": "future_legacy",
+    "capital_cap_usdt": 150.0,
+    "leverage": 10,
+    "margin_mode": "cross",
+    "fixed_margin_usdt": 5.0,            # Jimmy-like tiny ticket
+    "max_open_positions": 4,
+    "fee_pct": 0.05,
+    "paper_slippage_pct": 0.02,
+    "prefer_short": True,                # Tape is short-heavy
+    "loop_seconds": 1,
+    # Exits (price %, not leveraged)
+    "candle_sl_pct": 0.35,
+    "peak_levels_pct": [2.3, 2.7, 3.6, 4.0, 5.0, 5.7],
+    "peak_pullback_pct": 1.07,
+    "sl_recovery_max_seconds": 45,
+    "sl_recovery_exit_abs_pct": 0.10,    # back within 0.10% of entry → recovery exit
+    "weak_recovery_min_pct": 1.80,
+    # Entry v1 placeholder (pressure) — refine with fill forensics
+    "entry_min_sell_pressure_pct": 58.0,
+    "entry_max_buy_pressure_pct": 42.0,
+}
+
+LEGACY_SPOT_SKIM_CONFIG = {
+    "enabled": False,                    # Spot skim/bag clone — OFF by default
+    "capital_cap_usdt": 150.0,
+    "max_open_bags": 8,
+    "trade_usdt": 20.0,
+    "tp1_pct": 1.20,                     # HyperFlow spot TP1 zone
+    "peak_pullback_pct": 0.20,           # lock after peak pullback ≥ 0.20%
+    "never_close_below_entry": True,     # bag losers; only skim winners
+    "fee_pct": 0.10,
+}
+
 # --- MARKET REGIME / CHOP-SHOCK CLASSIFIER ---
 REGIME_CONFIG = {
     "bbw_ranging_threshold_pct": 2.5,
