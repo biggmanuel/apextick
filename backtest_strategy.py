@@ -99,6 +99,85 @@ def _adx_series(k: list, n: int = 14) -> list[float]:
     return out
 
 
+def _structure_edge_at_price(
+    klines: list,
+    i: int,
+    direction: str,
+    price: float,
+    min_stop_pct: float = 1.5,
+    max_stop_pct: float = 5.5,
+    min_gap: float = 0.002,
+    max_ob_lookback: int = 10,
+) -> float | None:
+    """
+    Zero-lookahead OB/FVG edge at `price` using only candles that closed before bar i.
+    Same gap/OB rules as smart_money_concepts.map_structure (1h proxy; live uses 15m).
+    Returns the narrowest valid zone-edge stop, or None.
+    """
+    if i < 5 or price <= 0:
+        return None
+    zone_dir = "BULLISH" if direction == "LONG" else "BEARISH"
+    # Formation uses candles through i-1 so the signal bar cannot invent structure.
+    end = i  # exclusive upper bound for formation index in map_structure terms
+    candidates = []
+    for idx in range(2, end - 1):
+        c1_high, c1_low = klines[idx - 2][2], klines[idx - 2][3]
+        c2_open, c2_close = klines[idx - 1][1], klines[idx - 1][4]
+        c3_high, c3_low = klines[idx][2], klines[idx][3]
+        zones = []
+        if c1_high < c3_low and c2_close > c2_open:
+            if (c3_low - c1_high) / c1_high >= min_gap:
+                zones.append(("BULLISH", c3_low, c1_high, idx))
+                for j in range(idx - 2, max(idx - 2 - max_ob_lookback, -1), -1):
+                    if klines[j][4] < klines[j][1]:
+                        zones.append(("BULLISH", klines[j][2], klines[j][3], idx))
+                        break
+        elif c1_low > c3_high and c2_close < c2_open:
+            if (c1_low - c3_high) / c3_high >= min_gap:
+                zones.append(("BEARISH", c1_low, c3_high, idx))
+                for j in range(idx - 2, max(idx - 2 - max_ob_lookback, -1), -1):
+                    if klines[j][4] > klines[j][1]:
+                        zones.append(("BEARISH", klines[j][2], klines[j][3], idx))
+                        break
+        for zdir, top, bottom, form_i in zones:
+            if zdir != zone_dir or top <= bottom:
+                continue
+            # Invalidate / mitigate against later closed candles before the signal bar.
+            dead = False
+            tapped = False
+            for c in klines[form_i + 1 : i]:
+                high, low = c[2], c[3]
+                if zdir == "BULLISH":
+                    if low < bottom:
+                        dead = True
+                        break
+                    if low <= top:
+                        tapped = True
+                else:
+                    if high > top:
+                        dead = True
+                        break
+                    if high >= bottom:
+                        tapped = True
+            if dead:
+                continue
+            # Live accepts PENDING or MITIGATED; require at least a tap or price inside now.
+            buffer = price * 0.002
+            if not (bottom <= price + buffer and top >= price - buffer):
+                continue
+            edge = bottom if direction == "LONG" else top
+            if (direction == "LONG" and price < edge) or (direction == "SHORT" and price > edge):
+                continue
+            stop_pct = abs(price - edge) / price * 100.0
+            if stop_pct < min_stop_pct or stop_pct > max_stop_pct:
+                continue
+            candidates.append((top - bottom, edge, tapped))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0])  # narrowest zone first
+    return candidates[0][1]
+
+
 def run_backtest(
     btc_klines: list,
     alt_klines: dict[str, list],
@@ -106,17 +185,32 @@ def run_backtest(
     adx_min: float | None = None,
     pause_on_btc_chop: bool | None = None,
     throttle_on_btc_chop: bool | None = None,
+    require_market_structure: bool | None = None,
+    structure_stop_preferred: bool | None = None,
 ) -> dict:
     """Runs zero-lookahead portfolio backtests for both Futures and Spot on preloaded 1h candles.
 
     Futures now mirrors live chop handling:
       - pause_on_btc_chop: hard-skip new entries while Kaufman ER labels BTC as CHOP
       - throttle_on_btc_chop: when pause is off, CHOP uses CAUTION risk/slots
+      - require_market_structure: MTF signals also need an OB/FVG at price (1h proxy)
     """
     spread_min = float(FUTURES_CONFIG["min_btc_macro_spread_pct"] if spread_min is None else spread_min)
     adx_min = float(FUTURES_CONFIG["min_adx"] if adx_min is None else adx_min)
     pause_chop = bool(FUTURES_CONFIG.get("pause_on_btc_chop", True) if pause_on_btc_chop is None else pause_on_btc_chop)
     throttle_chop = bool(FUTURES_CONFIG.get("throttle_on_btc_chop", True) if throttle_on_btc_chop is None else throttle_on_btc_chop)
+    req_structure = bool(
+        FUTURES_CONFIG.get("require_market_structure", True)
+        if require_market_structure is None
+        else require_market_structure
+    )
+    struct_stop = bool(
+        FUTURES_CONFIG.get("structure_stop_preferred", True)
+        if structure_stop_preferred is None
+        else structure_stop_preferred
+    )
+    min_stop_pct = float(FUTURES_CONFIG.get("min_stop_pct", 1.5))
+    max_stop_pct = float(FUTURES_CONFIG.get("max_stop_pct", 5.5))
 
     bc = [x[4] for x in btc_klines]
     be9 = compute_ema_series(bc, 9)
@@ -188,6 +282,8 @@ def run_backtest(
     entries_total = 0
     entries_in_chop = 0
     entries_blocked_by_pause = 0
+    entries_blocked_by_structure = 0
+    entries_with_structure = 0
     macro_on_hours = 0
     macro_on_but_chop_hours = 0
 
@@ -304,12 +400,29 @@ def run_backtest(
                     if dist / c <= 0.055:
                         sig = ("SHORT", c + dist, c + dist * 1.6, c - dist * 2.5, c - dist * 5.0, ca + abs(c_spread))
             if sig:
-                cands.append((sig[5], sym, c, sig))
+                dr0 = sig[0]
+                edge = _structure_edge_at_price(
+                    d["k"], i, dr0, c, min_stop_pct=min_stop_pct, max_stop_pct=max_stop_pct
+                )
+                if req_structure and edge is None:
+                    entries_blocked_by_structure += 1
+                    continue
+                score = sig[5] + (5.0 if edge is not None else 0.0)
+                cands.append((score, sym, c, sig, edge))
         cands.sort(reverse=True)
-        for _, sym, c, sig in cands:
+        for _, sym, c, sig, edge in cands:
             if len(f_pos) >= f_max_pos:
                 break
             dr, sl, hsl, tp1, tp2, _ = sig
+            if edge is not None and struct_stop:
+                dist = abs(c - edge)
+                orig_risk = abs(c - sl) if abs(c - sl) > 1e-12 else dist
+                tp1_mult = abs(tp1 - c) / orig_risk if orig_risk > 0 else 2.2
+                tp2_mult = abs(tp2 - c) / orig_risk if orig_risk > 0 else 4.5
+                sl = edge
+                hsl = c - dist * 1.6 if dr == "LONG" else c + dist * 1.6
+                tp1 = c + dist * tp1_mult if dr == "LONG" else c - dist * tp1_mult
+                tp2 = c + dist * tp2_mult if dr == "LONG" else c - dist * tp2_mult
             ep = c * (1.0 + f_slip) if dr == "LONG" else c * (1.0 - f_slip)
             eff = abs(ep - sl) / ep + 2.0 * f_fee + 2.0 * f_slip
             margin = min((f_eq * f_risk_pct) / (lev * max(eff, 1e-6)), f_eq * 0.10)
@@ -320,6 +433,8 @@ def run_backtest(
                 "orig": margin, "rem": margin, "banked": -ef, "tp1_hit": False, "tp2_hit": False, "wm": ep, "bar": i,
             }
             entries_total += 1
+            if edge is not None:
+                entries_with_structure += 1
             if in_chop:
                 entries_in_chop += 1
 
@@ -443,6 +558,8 @@ def run_backtest(
             "adx_min": adx_min,
             "pause_on_btc_chop": pause_chop,
             "throttle_on_btc_chop": throttle_chop,
+            "require_market_structure": req_structure,
+            "structure_stop_preferred": struct_stop,
         },
         "regime": {
             "chop_hours": chop_hours,
@@ -456,6 +573,8 @@ def run_backtest(
             "total": entries_total,
             "in_chop": entries_in_chop,
             "blocked_by_pause": entries_blocked_by_pause,
+            "blocked_by_structure": entries_blocked_by_structure,
+            "with_structure": entries_with_structure,
         },
     }
 
