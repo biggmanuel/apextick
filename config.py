@@ -148,8 +148,10 @@ FUTURES_CONFIG = {
 # --- HYPERFLOW future_legacy CLONE (paper experiment; OFF by default) ---
 # See HYPERFLOW_RE.md. No memecoins, no admin/copy. Does not replace MTF engines until enabled.
 LEGACY_SCALP_CONFIG = {
-    "enabled": False,                    # Master switch — keep False until paper soak
+    "enabled": True,                     # Paper HyperFlow-style scalp book (separate account)
     "protocol_target": "future_legacy",
+    "account_id": "Legacy_Scalp_Paper_150",
+    "display_name": "Legacy Scalp ($150)",
     "capital_cap_usdt": 150.0,
     "leverage": 10,
     "margin_mode": "cross",
@@ -159,6 +161,11 @@ LEGACY_SCALP_CONFIG = {
     "paper_slippage_pct": 0.02,
     "prefer_short": True,                # Tape is short-heavy
     "loop_seconds": 1,
+    "paper_only": True,                  # Never place LIVE orders from this engine
+    "min_volume_24h_usd": 20_000_000,
+    "account_entry_cooldown_seconds": 45,
+    "pair_cooldown_seconds": 180,
+    "skip_bases": ["BTC", "ETH", "BNB"],
     # Exits (price %, not leveraged)
     "candle_sl_pct": 0.35,
     "peak_levels_pct": [2.3, 2.7, 3.6, 4.0, 5.0, 5.7],
@@ -166,9 +173,11 @@ LEGACY_SCALP_CONFIG = {
     "sl_recovery_max_seconds": 45,
     "sl_recovery_exit_abs_pct": 0.10,    # back within 0.10% of entry → recovery exit
     "weak_recovery_min_pct": 1.80,
-    # Entry v1 placeholder (pressure) — refine with fill forensics
-    "entry_min_sell_pressure_pct": 58.0,
-    "entry_max_buy_pressure_pct": 42.0,
+    # Entry v1: BTC trade-pressure bias (refine with fill forensics later)
+    "entry_min_sell_pressure_pct": 55.0,
+    "entry_max_buy_pressure_pct": 45.0,
+    "entry_min_buy_pressure_pct": 55.0,  # for LONGs if prefer_short is off
+    "pressure_max_age_seconds": 30,
 }
 
 LEGACY_SPOT_SKIM_CONFIG = {

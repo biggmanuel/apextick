@@ -392,6 +392,24 @@ def init_db():
             ) VALUES (?, ?, 1, 1, ?, ?, ?, ?, 0.0)
         """, ("Emmanuel_Paper_150", "Emmanuel ($150)", 150.0, 150.0, 150.0, 150.0), commit=True)
 
+    # HyperFlow-style legacy scalp paper book (separate ledger from MTF futures)
+    try:
+        from config import LEGACY_SCALP_CONFIG
+        leg_id = str(LEGACY_SCALP_CONFIG.get("account_id") or "Legacy_Scalp_Paper_150")
+        leg_name = str(LEGACY_SCALP_CONFIG.get("display_name") or "Legacy Scalp ($150)")
+        leg_cap = float(LEGACY_SCALP_CONFIG.get("capital_cap_usdt") or 150.0)
+    except Exception:
+        leg_id, leg_name, leg_cap = "Legacy_Scalp_Paper_150", "Legacy Scalp ($150)", 150.0
+    existing_leg = execute_query("SELECT id FROM accounts WHERE account_id = ?", (leg_id,), fetch_one=True)
+    if not existing_leg:
+        execute_query("""
+            INSERT INTO accounts (
+                account_id, display_name, spot_enabled, futures_enabled,
+                spot_balance_usdt, spot_capital_cap,
+                futures_balance_usdt, futures_capital_cap, futures_live_withdraw
+            ) VALUES (?, ?, 0, 1, 0.0, 0.0, ?, ?, 0.0)
+        """, (leg_id, leg_name, leg_cap, leg_cap), commit=True)
+
     # Pre-Seed the God-Mode Dashboard Toggles
     default_settings = [
         ('paper_trading_enabled', '1'),

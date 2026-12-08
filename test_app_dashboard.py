@@ -57,7 +57,7 @@ q("UPDATE bot_settings SET value='1' WHERE key='paper_trading_enabled'", commit=
 r = client.post("/api/toggle-btc-gate", json={"override": "nope"}, headers=H);  check("btc-gate garbage -> 400", r.status_code == 400)
 
 # ---------------- positions / statistics
-q("UPDATE accounts SET futures_balance_usdt=100, spot_balance_usdt=100", commit=True)
+q("UPDATE accounts SET futures_balance_usdt=100, spot_balance_usdt=100 WHERE account_id=?", (ACCT,), commit=True)
 MARKET_STATE["live_prices"].update({"AAA/USDT": 90.0, "SPT/USDT": 11.0})
 tp1_id = add_fut("AAA/USDT", "SHORT", 100.0, 2.8, 0.7, 0.337, 1)          # 75% already banked at TP1
 add_fut("W1/USDT", "LONG", 1, 2, 0, 0, 0, status="CLOSED", close_type="TRAILING SL HIT (-1.5%)", pnl=0.9)

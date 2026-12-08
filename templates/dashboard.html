@@ -299,6 +299,11 @@
             <div class="kpi-sub">Win Rate: <span id="kpi-spot-wr" class="text-cyan">...</span> &middot; Open P/L: <span id="kpi-spot-unreal">...</span></div>
         </div>
         <div class="kpi-card">
+            <div class="kpi-title">Legacy Scalp PnL</div>
+            <div class="kpi-value text-profit" id="kpi-legacy-pnl">...</div>
+            <div class="kpi-sub">HF-style &middot; WR <span id="kpi-legacy-wr" class="text-cyan">...</span> &middot; Open P/L: <span id="kpi-legacy-unreal">...</span></div>
+        </div>
+        <div class="kpi-card">
             <div class="kpi-title">Active Positions</div>
             <div class="kpi-value text-cyan" id="kpi-open-pos">...</div>
             <div class="kpi-sub" id="kpi-open-sub">...</div>
@@ -724,7 +729,8 @@
 
     function colorClass(v) { return v >= 0 ? 'text-profit' : 'text-loss'; }
 
-    function renderStats(spot, fut) {
+    function renderStats(spot, fut, legacy) {
+        legacy = legacy || {};
         setText('kpi-fut-pnl', formatCurrency(fut.net_pnl));
         setClass('kpi-fut-pnl', 'kpi-value ' + colorClass(num(fut.net_pnl)));
         setText('kpi-fut-wr', fut.win_rate);
@@ -737,10 +743,17 @@
         setText('kpi-spot-unreal', signedUsd(num(spot.unrealized_pnl)));
         setClass('kpi-spot-unreal', colorClass(num(spot.unrealized_pnl)));
 
-        setText('kpi-open-pos', num(fut.open_positions) + num(spot.open_positions));
-        setText('kpi-open-sub', 'Futures ' + num(fut.open_positions) + ' \u00b7 Spot ' + num(spot.open_positions));
-        setText('kpi-portfolio', formatCurrency(num(fut.portfolio_value) + num(spot.portfolio_value)));
-        setText('kpi-cash', formatCurrency(num(fut.cash_balance) + num(spot.cash_balance)));
+        setText('kpi-legacy-pnl', formatCurrency(legacy.net_pnl));
+        setClass('kpi-legacy-pnl', 'kpi-value ' + colorClass(num(legacy.net_pnl)));
+        setText('kpi-legacy-wr', legacy.win_rate || '0.00%');
+        setText('kpi-legacy-unreal', signedUsd(num(legacy.unrealized_pnl)));
+        setClass('kpi-legacy-unreal', colorClass(num(legacy.unrealized_pnl)));
+
+        const openAll = num(fut.open_positions) + num(spot.open_positions) + num(legacy.open_positions);
+        setText('kpi-open-pos', openAll);
+        setText('kpi-open-sub', 'MTF ' + num(fut.open_positions) + ' \u00b7 Scalp ' + num(legacy.open_positions) + ' \u00b7 Spot ' + num(spot.open_positions));
+        setText('kpi-portfolio', formatCurrency(num(fut.portfolio_value) + num(spot.portfolio_value) + num(legacy.portfolio_value)));
+        setText('kpi-cash', formatCurrency(num(fut.cash_balance) + num(spot.cash_balance) + num(legacy.cash_balance)));
     }
 
     function renderPowder(powders) {
@@ -819,6 +832,16 @@
                 ? '<button class="btn-close" disabled title="LIVE trades must be closed on Binance">Close on Binance</button>'
                 : '<button class="btn-close" data-act="close" data-type="' + esc(p.type) + '" data-id="' + esc(p.id) + '" data-pair="' + esc(p.pair) + '">Force Close</button>';
 
+            const engine = p.engine || (isFut ? 'mtf' : 'spot');
+            const engineBadge = engine === 'legacy_scalp'
+                ? '<span class="sniper-badge active-secure">LEGACY SCALP</span>'
+                : (isFut ? '<span class="sniper-badge">MTF</span>' : '');
+            if (engine === 'legacy_scalp') {
+                protocolHtml = engineBadge + '<span class="sniper-badge">PEAK/CANDLE SL</span>';
+            } else {
+                protocolHtml = engineBadge + protocolHtml;
+            }
+
             return '<tr>' +
                 '<td style="font-weight: 700;">' + esc(p.pair) + '</td>' +
                 '<td><span class="tag ' + tagClass + '">' + esc(p.direction) + '</span></td>' +
@@ -858,7 +881,7 @@
         const spot = hist.spot_trades || [];
         $('futures-history-tbody').innerHTML = fut.length ? fut.map((h) =>
             historyRow(h, num(h.pnl_pct != null ? h.pnl_pct : h.profit_pct),
-                '<td class="font-mono" style="font-size:0.75rem;">' + esc(h.close_type || 'UNKNOWN') + '</td>',
+                '<td class="font-mono" style="font-size:0.75rem;">' + esc((h.engine === 'legacy_scalp' ? 'SCALP · ' : '') + (h.close_type || 'UNKNOWN')) + '</td>',
                 directionCell(h.direction))).join('') :
             '<tr><td colspan="6" style="text-align: center; color: var(--text-muted);">No closed futures trades yet.</td></tr>';
         $('spot-history-tbody').innerHTML = spot.length ? spot.map((h) =>
@@ -965,7 +988,7 @@
             const logs = force || tick % 2 === 0;     // logs: every ~6s
             const jobs = [
                 ['status', '/api/status'], ['sent', '/api/btc-sentiment'], ['spot', '/api/statistics'],
-                ['fut', '/api/futures/statistics'], ['pos', '/api/positions']
+                ['fut', '/api/futures/statistics'], ['legacy', '/api/legacy/statistics'], ['pos', '/api/positions']
             ];
             if (slow) jobs.push(['powder', '/api/market/powder-keg'], ['smc', '/api/market/smc-zones'], ['hist', '/api/trades'], ['perf', '/api/performance']);
             if (logs) jobs.push(['logs', '/api/logs']);
@@ -977,7 +1000,7 @@
             const safe = (fn) => { try { fn(); } catch (e) { console.error('Render error:', e); } };
             if (R.status) safe(() => renderStatus(R.status));
             if (R.sent) safe(() => renderSentiment(R.sent));
-            if (R.spot && R.fut) safe(() => renderStats(R.spot, R.fut));
+            if (R.spot && R.fut) safe(() => renderStats(R.spot, R.fut, R.legacy || {}));
             if (R.pos) safe(() => renderPositions(R.pos));
             if (R.powder) safe(() => renderPowder(R.powder));
             if (R.smc) safe(() => renderSmc(R.smc));

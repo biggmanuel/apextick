@@ -97,7 +97,10 @@ We will refine entries by matching legacy bot fills to 1m/5m pressure once the e
 
 ## 5. Build plan (paper first)
 
-1. **`legacy_scalp` Futures paper engine** — exits first (CANDLE_SL + PEAK ladder + SL_RECOVERY)  
+1. **`legacy_scalp` Futures paper engine** — **LIVE IN REPO** as a separate paper account
+   (`Legacy_Scalp_Paper_150`) on the same dashboard (`/api/legacy/statistics`, Legacy Scalp KPI).
+   Exits: CANDLE_SL + PEAK ladder + SL_RECOVERY. Entry v1: BTC sell-pressure bias.
+   Does **not** replace MTF Futures. Deploy: `git pull` + restart on the server.  
 2. **Simple pressure SHORT entries** — iterate with fill forensics  
 3. **Spot skim engine** — +1.2% / 0.20% pullback lock; no forced loser exits  
 4. **Side-by-side** with current MTF bot (flag), do not replace until paper expectancy looks HF-like  

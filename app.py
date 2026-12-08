@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from flask import Flask, render_template, request, jsonify
 
 # --- APEXTICK CORE IMPORTS ---
-from config import BOT_NAME, ADMIN_KEY, MARKET_SCANNER_CONFIG, FUTURES_CONFIG, SPOT_CONFIG
+from config import BOT_NAME, ADMIN_KEY, MARKET_SCANNER_CONFIG, FUTURES_CONFIG, SPOT_CONFIG, LEGACY_SCALP_CONFIG
 from database import init_db, execute_query, add_log, get_connection, IS_POSTGRES
 
 from btc_decline_signal import (
@@ -22,6 +22,10 @@ from futures_engine import (
     calculate_futures_macro_trend,
     get_futures_bot_state,
 )
+from legacy_scalp_engine import run_legacy_scalp_tick
+
+MTF_FUTURES_ACCOUNT = "Emmanuel_Paper_150"
+LEGACY_SCALP_ACCOUNT = str(LEGACY_SCALP_CONFIG.get("account_id") or "Legacy_Scalp_Paper_150")
 
 # Quantitative Brains
 from regime_manager import RegimeManager
@@ -66,6 +70,16 @@ def futures_engine_loop():
         except Exception as e: add_log("ERROR", "futures_engine", f"Execution Error: {e}")
         time.sleep(3)
 
+def legacy_scalp_engine_loop():
+    add_log("INFO", "system", "Legacy Scalp (HyperFlow-style) Engine Thread Started.")
+    while True:
+        try:
+            run_legacy_scalp_tick()
+        except Exception as e:
+            add_log("ERROR", "legacy_scalp", f"Execution Error: {e}")
+        sleep_s = float(LEGACY_SCALP_CONFIG.get("loop_seconds") or 1)
+        time.sleep(max(0.5, sleep_s))
+
 def start_background_services():
     """Initializes the Phase 1 & Phase 2 Quantitative Brains, then the Execution Arms."""
     init_db()
@@ -93,6 +107,11 @@ def start_background_services():
     # Phase 3: Spin up the Execution Arms (GridEngine stub intentionally not started)
     threading.Thread(target=spot_engine_loop, daemon=True).start()
     threading.Thread(target=futures_engine_loop, daemon=True).start()
+    if bool(LEGACY_SCALP_CONFIG.get("enabled", False)):
+        threading.Thread(target=legacy_scalp_engine_loop, daemon=True).start()
+        add_log("INFO", "system", f"Legacy scalp PAPER book enabled on account {LEGACY_SCALP_ACCOUNT}.")
+    else:
+        add_log("INFO", "system", "Legacy scalp engine is disabled in config.")
 
 # =============================================================================
 # HELPERS
@@ -269,8 +288,12 @@ def api_status():
     prices_ts = float(MARKET_STATE.get("prices_ts") or 0.0)
     prices_age = (time.time() - prices_ts) if prices_ts > 0 else None
 
-    acct_row = execute_query("SELECT account_id FROM accounts WHERE futures_enabled = 1 ORDER BY id ASC LIMIT 1", fetch_one=True)
-    acct_id = acct_row["account_id"] if acct_row else "Emmanuel_Paper_150"
+    acct_row = execute_query(
+        "SELECT account_id FROM accounts WHERE futures_enabled = 1 AND account_id != ? ORDER BY id ASC LIMIT 1",
+        (LEGACY_SCALP_ACCOUNT,),
+        fetch_one=True,
+    )
+    acct_id = acct_row["account_id"] if acct_row else MTF_FUTURES_ACCOUNT
     bot_state = get_futures_bot_state(acct_id, current_mode)
     btc_ema_trend = calculate_futures_macro_trend()
 
@@ -293,6 +316,10 @@ def api_status():
         "futures_bot_reason": bot_state["reason"],
         "futures_risk_multiplier": bot_state["risk_multiplier"],
         "futures_max_positions": bot_state["max_positions"],
+        "legacy_scalp_enabled": bool(LEGACY_SCALP_CONFIG.get("enabled", False)),
+        "legacy_scalp_account": LEGACY_SCALP_ACCOUNT,
+        "buy_pressure_pct": float(MARKET_STATE.get("buy_pressure_pct", 50.0)),
+        "sell_pressure_pct": float(MARKET_STATE.get("sell_pressure_pct", 50.0)),
     })
 
 # =============================================================================
@@ -355,7 +382,10 @@ def api_statistics():
         open_value += qty * price
         unrealized += (price - entry) * qty
 
-    accts = execute_query("SELECT SUM(spot_balance_usdt) as tot FROM accounts", fetch_one=True)
+    accts = execute_query(
+        "SELECT SUM(spot_balance_usdt) as tot FROM accounts WHERE spot_enabled = 1",
+        fetch_one=True,
+    )
     cash = float(accts["tot"]) if accts and accts["tot"] else 0.0
 
     return jsonify({
@@ -367,15 +397,15 @@ def api_statistics():
         "unrealized_pnl": round(unrealized, 2)
     })
 
-@app.route("/api/futures/statistics", methods=["GET"])
-def api_futures_statistics():
-    current_mode = get_trade_mode()
-
-    fut_trades = execute_query("SELECT * FROM futures_trades WHERE trade_mode = ?", (current_mode,), fetch_all=True) or []
+def _futures_book_stats(account_id: str, current_mode: str) -> dict:
+    fut_trades = execute_query(
+        "SELECT * FROM futures_trades WHERE trade_mode = ? AND account_id = ?",
+        (current_mode, account_id),
+        fetch_all=True,
+    ) or []
     closed = [t for t in fut_trades if t["status"] == "CLOSED"]
     open_pos = [t for t in fut_trades if t["status"] == "OPEN"]
 
-    # Net PnL = closed results + profit already banked on open trades (TP1 slices, entry fees)
     net_pnl = sum(float(t["pnl_usdt"] or 0) for t in fut_trades)
     wins = len([t for t in closed if float(t["pnl_usdt"] or 0) > 0])
     win_rate = (wins / len(closed) * 100.0) if closed else 0.0
@@ -388,18 +418,39 @@ def api_futures_statistics():
         open_margin += rem
         unrealized += runner
 
-    accts = execute_query("SELECT SUM(futures_balance_usdt) as tot FROM accounts", fetch_one=True)
-    cash = float(accts["tot"]) if accts and accts["tot"] else 0.0
-
-    return jsonify({
+    acct = execute_query(
+        "SELECT futures_balance_usdt FROM accounts WHERE account_id = ?",
+        (account_id,),
+        fetch_one=True,
+    )
+    cash = float(acct["futures_balance_usdt"]) if acct else 0.0
+    return {
+        "account_id": account_id,
         "completed_trades": len(closed),
         "win_rate": f"{win_rate:.2f}%",
         "net_pnl": round(net_pnl, 2),
-        "portfolio_value": round(cash + open_margin + unrealized, 2),   # equity: cash + open margin + runner PnL
+        "portfolio_value": round(cash + open_margin + unrealized, 2),
         "cash_balance": round(cash, 2),
         "unrealized_pnl": round(unrealized, 2),
-        "open_positions": len(open_pos)
-    })
+        "open_positions": len(open_pos),
+    }
+
+
+@app.route("/api/futures/statistics", methods=["GET"])
+def api_futures_statistics():
+    """MTF Futures sniper book only (excludes legacy scalp account)."""
+    current_mode = get_trade_mode()
+    return jsonify(_futures_book_stats(MTF_FUTURES_ACCOUNT, current_mode))
+
+
+@app.route("/api/legacy/statistics", methods=["GET"])
+def api_legacy_statistics():
+    """HyperFlow-style legacy scalp paper book."""
+    current_mode = get_trade_mode()
+    stats = _futures_book_stats(LEGACY_SCALP_ACCOUNT, current_mode)
+    stats["enabled"] = bool(LEGACY_SCALP_CONFIG.get("enabled", False))
+    stats["engine"] = "legacy_scalp"
+    return jsonify(stats)
 
 @app.route("/api/positions", methods=["GET"])
 def api_positions():
@@ -429,6 +480,15 @@ def api_positions():
         pair, entry, lev, direction = t["pair"], float(t["entry_price"]), int(t["leverage"]), t["direction"]
         live_price = MARKET_STATE["live_prices"].get(pair, entry)
         tp1_hit = bool(t["tp1_hit"])
+        acct = str(t.get("account_id") or "")
+        engine = "legacy_scalp" if acct == LEGACY_SCALP_ACCOUNT else "mtf"
+        try:
+            import json as _json
+            ctx = _json.loads(t.get("entry_context") or "{}")
+            if isinstance(ctx, dict) and ctx.get("engine"):
+                engine = str(ctx["engine"])
+        except Exception:
+            pass
 
         orig, rem, banked, runner = _futures_math(t, live_price)
         total_pnl = banked + runner                                    # real result so far
@@ -444,7 +504,9 @@ def api_positions():
             "tp1": tp1_hit,
             "current_sl": float(t.get("current_sl") or 0.0),
             "dynamic_tp1": float(t.get("dynamic_tp1") or 0.0),
-            "watermark": float(t.get("watermark_price") or entry)
+            "watermark": float(t.get("watermark_price") or entry),
+            "account_id": acct,
+            "engine": engine,
         })
 
     positions.sort(key=lambda x: x["roi_pct"], reverse=True)
@@ -624,9 +686,23 @@ def _performance(trades: list, pnl_key: str, futures: bool = False) -> dict:
 @app.route("/api/performance", methods=["GET"])
 def api_performance():
     mode = get_trade_mode()
-    fut = execute_query("SELECT * FROM futures_trades WHERE status = 'CLOSED' AND trade_mode = ? ORDER BY closed_at ASC, id ASC", (mode,), fetch_all=True) or []
+    fut = execute_query(
+        "SELECT * FROM futures_trades WHERE status = 'CLOSED' AND trade_mode = ? AND account_id = ? ORDER BY closed_at ASC, id ASC",
+        (mode, MTF_FUTURES_ACCOUNT),
+        fetch_all=True,
+    ) or []
+    leg = execute_query(
+        "SELECT * FROM futures_trades WHERE status = 'CLOSED' AND trade_mode = ? AND account_id = ? ORDER BY closed_at ASC, id ASC",
+        (mode, LEGACY_SCALP_ACCOUNT),
+        fetch_all=True,
+    ) or []
     spot = execute_query("SELECT * FROM spot_trades WHERE status = 'CLOSED' AND trade_mode = ? ORDER BY closed_at ASC, id ASC", (mode,), fetch_all=True) or []
-    return jsonify({"mode": mode, "futures": _performance(fut, "pnl_usdt", futures=True), "spot": _performance(spot, "profit_usdt")})
+    return jsonify({
+        "mode": mode,
+        "futures": _performance(fut, "pnl_usdt", futures=True),
+        "legacy_scalp": _performance(leg, "pnl_usdt", futures=True),
+        "spot": _performance(spot, "profit_usdt"),
+    })
 
 # =============================================================================
 # HISTORY & LOGS
@@ -637,11 +713,19 @@ def api_trades():
     current_mode = get_trade_mode()
 
     fut_exits = execute_query("""
-        SELECT pair, 'FUTURES' as type, direction, exit_price, pnl_usdt as realized_pnl, close_type, pnl_pct, closed_at
+        SELECT pair, 'FUTURES' as type, direction, exit_price, pnl_usdt as realized_pnl, close_type, pnl_pct, closed_at, account_id
         FROM futures_trades
         WHERE status = 'CLOSED' AND trade_mode = ?
         ORDER BY closed_at DESC LIMIT 200
     """, (current_mode,), fetch_all=True)
+    if fut_exits:
+        for row in fut_exits:
+            # sqlite Row may be immutable dict-like; normalize via rebuild in jsonify path
+            pass
+    # Annotate engine for the UI (mutable copies)
+    fut_exits = [dict(r) for r in (fut_exits or [])]
+    for row in fut_exits:
+        row["engine"] = "legacy_scalp" if row.get("account_id") == LEGACY_SCALP_ACCOUNT else "mtf"
 
     spot_exits = execute_query("""
         SELECT pair, 'SPOT' as type, exit_price, profit_usdt as realized_pnl, profit_pct, closed_at

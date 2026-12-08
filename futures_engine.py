@@ -629,7 +629,17 @@ def run_futures_engine_tick() -> str:
     halt_row = execute_query("SELECT value FROM bot_settings WHERE key = 'macro_halt'", fetch_one=True)
     is_halted = bool(halt_row and str(halt_row["value"]).strip().lower() in ("1", "true"))
 
-    accounts = execute_query("SELECT * FROM accounts WHERE futures_enabled = 1", fetch_all=True)
+    # MTF engine must not trade the HyperFlow legacy-scalp paper account.
+    try:
+        from config import LEGACY_SCALP_CONFIG as _LSC
+        _legacy_acct = str(_LSC.get("account_id") or "Legacy_Scalp_Paper_150")
+    except Exception:
+        _legacy_acct = "Legacy_Scalp_Paper_150"
+    accounts = execute_query(
+        "SELECT * FROM accounts WHERE futures_enabled = 1 AND account_id != ?",
+        (_legacy_acct,),
+        fetch_all=True,
+    )
     if not accounts:
         return "Execution halted: No active accounts."
 
