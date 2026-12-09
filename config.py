@@ -159,8 +159,12 @@ LEGACY_SCALP_CONFIG = {
     "max_open_positions": 4,
     "fee_pct": 0.05,
     "paper_slippage_pct": 0.02,
-    "prefer_short": True,                # Tape is short-heavy
+    "prefer_short": True,                # Tape is short-heavy (HF ~94% short in the studied window)
     "loop_seconds": 1,
+    "max_hold_seconds": 90,              # HF holds are usually 20–90s, not hours
+    "timeout_min_fav_pct": 0.40,         # after max hold, exit if not already clearly green
+    # Don't short a green BTC hour (that was the live bleed). Exact HF entry is still unknown.
+    "block_short_if_btc_1h_green_pct": 0.15,
     "paper_only": True,                  # Never place LIVE orders from this engine
     "min_volume_24h_usd": 20_000_000,
     "account_entry_cooldown_seconds": 45,

@@ -101,5 +101,15 @@ F.run_futures_engine_tick()
 after = q("SELECT COUNT(*) c FROM futures_trades WHERE account_id = ?", (ACCT,), fetch_one=True)["c"]
 check("MTF futures engine does not open on legacy account", before == after, f"{before}->{after}")
 
+# Green BTC hour blocks new shorts (HyperFlow does not fade a rising hour on pressure alone)
+q("DELETE FROM futures_trades WHERE account_id = ? AND status = 'OPEN'", (ACCT,), commit=True)
+MARKET_STATE["klines_1h"] = [{"o": 100, "c": 100}, {"o": 100, "c": 101.0}, {"o": 101, "c": 101}]
+MARKET_STATE["sell_pressure_pct"] = 70.0
+MARKET_STATE["buy_pressure_pct"] = 30.0
+MARKET_STATE["pressure_ts"] = time.time()
+msg_block = L.run_legacy_scalp_tick()
+n_open = q("SELECT COUNT(*) c FROM futures_trades WHERE account_id = ? AND status='OPEN'", (ACCT,), fetch_one=True)["c"]
+check("green BTC 1h blocks pressure shorts", n_open == 0 and "no_pressure" in str(msg_block), msg_block)
+
 print("\nFAILED:", fails if fails else "none")
 sys.exit(1 if fails else 0)

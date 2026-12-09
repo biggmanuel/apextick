@@ -211,16 +211,22 @@ def _manage_open(mode: str, cfg: dict) -> int:
             seconds_open = 0.0
 
         recovery_started_at = ctx.get("recovery_started_at")
-        reason, _ = decide_exit(
-            direction=direction,
-            entry=entry,
-            price=live,
-            watermark=wm,
-            seconds_open=seconds_open,
-            recovery_started_at=recovery_started_at,
-            now_ts=now_ts,
-            cfg=cfg,
-        )
+        max_hold = float(cfg.get("max_hold_seconds") or 0.0)
+        timeout_min = float(cfg.get("timeout_min_fav_pct", 0.40))
+        reason = None
+        if max_hold > 0 and seconds_open >= max_hold and fav < timeout_min and recovery_started_at is None:
+            reason = "SCALP_TIMEOUT"
+        if reason is None:
+            reason, _ = decide_exit(
+                direction=direction,
+                entry=entry,
+                price=live,
+                watermark=wm,
+                seconds_open=seconds_open,
+                recovery_started_at=recovery_started_at,
+                now_ts=now_ts,
+                cfg=cfg,
+            )
 
         # Arm recovery wait when decide_exit returns None but fav is past candle SL
         candle_sl = float(cfg["candle_sl_pct"])
@@ -240,7 +246,28 @@ def _manage_open(mode: str, cfg: dict) -> int:
     return exits
 
 
+def _last_closed_btc_1h_return_pct() -> float | None:
+    """Return of the last *closed* BTC 1h candle, in percent. None if no tape."""
+    kl = MARKET_STATE.get("klines_1h") or []
+    if len(kl) < 2:
+        return None
+    bar = kl[-2]
+    try:
+        o = float(bar.get("o") or 0.0)
+        c = float(bar.get("c") or 0.0)
+    except Exception:
+        return None
+    if o <= 0:
+        return None
+    return (c / o - 1.0) * 100.0
+
+
 def _pick_direction(cfg: dict) -> str | None:
+    """
+    Closest known HyperFlow bias — not their private entry formula.
+    SHORT only when sell pressure is clearly dominant AND the last closed
+    BTC hour is not green. LONG only if prefer_short is off.
+    """
     buy = float(MARKET_STATE.get("buy_pressure_pct", 50.0))
     sell = float(MARKET_STATE.get("sell_pressure_pct", 50.0))
     pressure_ts = float(MARKET_STATE.get("pressure_ts") or 0.0)
@@ -250,6 +277,10 @@ def _pick_direction(cfg: dict) -> str | None:
 
     prefer_short = bool(cfg.get("prefer_short", True))
     if sell >= float(cfg["entry_min_sell_pressure_pct"]) and buy <= float(cfg["entry_max_buy_pressure_pct"]):
+        green_block = float(cfg.get("block_short_if_btc_1h_green_pct", 0.15))
+        btc_1h = _last_closed_btc_1h_return_pct()
+        if btc_1h is not None and btc_1h >= green_block:
+            return None
         return "SHORT"
     if not prefer_short and buy >= float(cfg.get("entry_min_buy_pressure_pct", 55.0)):
         return "LONG"
