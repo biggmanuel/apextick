@@ -69,7 +69,13 @@ def decide_exit(
     if recovery_started_at is not None and fav >= weak_min:
         return "WEAK_RECOVERY_EXIT", price
 
-    # 3) Adverse handling: candle SL vs recovery window
+    # 3) Blow-through. A scalp stop is 0.35%. Past hard_cut the bounce is dead,
+    # so cut on this tick instead of waiting 45s and selling a much worse price.
+    hard_cut = float(cfg.get("hard_cut_pct", 0.55))
+    if fav <= -hard_cut:
+        return "CANDLE_SL_REACHED", price
+
+    # 4) Inside the stop band: quick flash, or a short recovery if it is still contained.
     if fav <= -candle_sl:
         if recovery_started_at is None:
             # Caller should set recovery_started_at=now; first touch can flash candle SL if very fast

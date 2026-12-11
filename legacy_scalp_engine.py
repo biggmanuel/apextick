@@ -1,15 +1,24 @@
 """
 HyperFlow future_legacy-style PAPER scalp engine.
 
-Separate account from the MTF Futures sniper. Fast loop, tiny tickets, tight exits
-(CANDLE_SL / PEAK ladder / SL_RECOVERY). Entries v1 use BTC trade-pressure bias.
+Separate account from the MTF Futures sniper. This book is a scalper: it decides
+on the last half-minute of BTC and of the coin itself, then it is out within
+about 90 seconds. It does not wait on the 1h chart.
+
+Before a ticket:
+  - BTC sell tape is actually heavy, and BTC is not ticking up right now
+  - this coin has already started the move, and has not already finished it
+  - one open scalp, not four copies of the same twitch
+  - a coin that just candle-stopped twice is left alone for 15 minutes
+The stop is a scalp stop: 0.35% can still try a quick bounce, past 0.55% it is cut.
 LIVE orders are intentionally never sent from this module.
 """
 from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timezone
+from collections import deque
+from datetime import datetime, timedelta, timezone
 
 from btc_decline_signal import MARKET_STATE, get_fresh_price
 from config import LEGACY_SCALP_CONFIG
@@ -18,6 +27,8 @@ from legacy_scalp_exits import decide_exit, favorable_move_pct, update_watermark
 
 ENGINE_TAG = "legacy_scalp"
 ACCT_ID = str(LEGACY_SCALP_CONFIG.get("account_id") or "Legacy_Scalp_Paper_150")
+# pair -> deque[(ts, price)] of the last few minutes. Scalp memory, not a chart.
+_tape: dict[str, deque] = {}
 
 
 def _cfg() -> dict:
@@ -33,6 +44,57 @@ def _parse_iso(iso_str: str) -> float:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.timestamp()
+
+
+def note_tape(pair: str, price: float, now: float | None = None) -> None:
+    """Remember a price print. Tests call this; the live loop calls it every tick."""
+    if not pair or price <= 0:
+        return
+    now = time.time() if now is None else now
+    dq = _tape.get(pair)
+    if dq is None:
+        dq = deque(maxlen=240)
+        _tape[pair] = dq
+    if dq and now - dq[-1][0] < 0.8:
+        dq[-1] = (now, float(price))
+    else:
+        dq.append((now, float(price)))
+
+
+def clear_tape(pair: str | None = None) -> None:
+    if pair is None:
+        _tape.clear()
+    else:
+        _tape.pop(pair, None)
+
+
+def coin_impulse_pct(pair: str, seconds: float, now: float | None = None) -> float | None:
+    """Percent change across the scalp window. None until we have actually watched it."""
+    now = time.time() if now is None else now
+    dq = _tape.get(pair)
+    if not dq or seconds <= 0:
+        return None
+    cutoff = now - seconds
+    anchor = None
+    for ts, px in dq:
+        if ts <= cutoff:
+            anchor = (ts, px)
+    if anchor is None:
+        return None
+    latest_ts, latest_px = dq[-1]
+    if latest_ts - anchor[0] < seconds * 0.7 or anchor[1] <= 0:
+        return None
+    return (latest_px / anchor[1] - 1.0) * 100.0
+
+
+def _impulse_ok(direction: str, impulse: float | None, cfg: dict) -> bool:
+    if impulse is None:
+        return False
+    lo = float(cfg.get("coin_confirm_min_pct", 0.12))
+    hi = float(cfg.get("coin_confirm_max_pct", 1.20))
+    if direction == "SHORT":
+        return -hi <= impulse <= -lo
+    return lo <= impulse <= hi
 
 
 def _paper_fill(price: float, is_buy: bool, slip_pct: float) -> float:
@@ -166,6 +228,8 @@ def _manage_open(mode: str, cfg: dict) -> int:
         direction = trade["direction"]
         entry = float(trade["entry_price"])
         live = get_fresh_price(pair)
+        if live > 0:
+            note_tape(pair, live)
         if live <= 0:
             # Stale feed: do nothing (fail closed on exits that need a price)
             row = execute_query(
@@ -246,27 +310,29 @@ def _manage_open(mode: str, cfg: dict) -> int:
     return exits
 
 
-def _last_closed_btc_1h_return_pct() -> float | None:
-    """Return of the last *closed* BTC 1h candle, in percent. None if no tape."""
-    kl = MARKET_STATE.get("klines_1h") or []
-    if len(kl) < 2:
-        return None
-    bar = kl[-2]
-    try:
-        o = float(bar.get("o") or 0.0)
-        c = float(bar.get("c") or 0.0)
-    except Exception:
-        return None
-    if o <= 0:
-        return None
-    return (c / o - 1.0) * 100.0
+def _watch_btc(cfg: dict) -> None:
+    px = get_fresh_price("BTC/USDT")
+    if px > 0:
+        note_tape("BTC/USDT", px)
+
+
+def _recent_candle_stops(pair: str, mode: str, window_s: float) -> int:
+    since = (datetime.now(timezone.utc) - timedelta(seconds=window_s)).isoformat()
+    row = execute_query(
+        """SELECT COUNT(*) AS c FROM futures_trades
+           WHERE account_id = ? AND trade_mode = ? AND pair = ? AND status = 'CLOSED'
+             AND closed_at >= ? AND close_type LIKE '%CANDLE_SL%'""",
+        (ACCT_ID, mode, pair, since),
+        fetch_one=True,
+    )
+    return int(row["c"] or 0) if row else 0
 
 
 def _pick_direction(cfg: dict) -> str | None:
     """
-    Closest known HyperFlow bias — not their private entry formula.
-    SHORT only when sell pressure is clearly dominant AND the last closed
-    BTC hour is not green. LONG only if prefer_short is off.
+    Scalp bias on the live tape, not the 1h candle.
+    SHORT only when sell pressure is heavy AND BTC is not ticking up over the
+    same half-minute the coin has to confirm. LONG only if prefer_short is off.
     """
     buy = float(MARKET_STATE.get("buy_pressure_pct", 50.0))
     sell = float(MARKET_STATE.get("sell_pressure_pct", 50.0))
@@ -275,14 +341,18 @@ def _pick_direction(cfg: dict) -> str | None:
     if pressure_ts <= 0 or (time.time() - pressure_ts) > max_age:
         return None
 
+    window = float(cfg.get("coin_confirm_seconds", 30))
+    btc_impulse = coin_impulse_pct("BTC/USDT", window)
+    block_up = float(cfg.get("btc_block_if_up_pct", 0.08))
+
     prefer_short = bool(cfg.get("prefer_short", True))
     if sell >= float(cfg["entry_min_sell_pressure_pct"]) and buy <= float(cfg["entry_max_buy_pressure_pct"]):
-        green_block = float(cfg.get("block_short_if_btc_1h_green_pct", 0.15))
-        btc_1h = _last_closed_btc_1h_return_pct()
-        if btc_1h is not None and btc_1h >= green_block:
+        if btc_impulse is None or btc_impulse > block_up:
             return None
         return "SHORT"
-    if not prefer_short and buy >= float(cfg.get("entry_min_buy_pressure_pct", 55.0)):
+    if not prefer_short and buy >= float(cfg.get("entry_min_buy_pressure_pct", 70.0)):
+        if btc_impulse is None or btc_impulse < -block_up:
+            return None
         return "LONG"
     return None
 
@@ -333,7 +403,12 @@ def _open_entry(mode: str, cfg: dict) -> str | None:
         return "low_margin"
 
     pair_cd = float(cfg.get("pair_cooldown_seconds", 180))
+    window = float(cfg.get("coin_confirm_seconds", 30))
+    ban_count = int(cfg.get("pair_stop_ban_count", 2))
+    ban_window = float(cfg.get("pair_stop_ban_seconds", 900))
     chosen = None
+    chosen_impulse = None
+    saw_ban = False
     for p in pairs:
         pair = p["pair"]
         base = pair.split("/")[0]
@@ -341,14 +416,22 @@ def _open_entry(mode: str, cfg: dict) -> str | None:
             continue
         if _pair_on_cooldown(pair, mode, pair_cd):
             continue
+        if _recent_candle_stops(pair, mode, ban_window) >= ban_count:
+            saw_ban = True
+            continue
         px = get_fresh_price(pair)
         if px <= 0:
             continue
+        note_tape(pair, px)
+        impulse = coin_impulse_pct(pair, window)
+        if not _impulse_ok(direction, impulse, cfg):
+            continue
         chosen = (pair, px)
+        chosen_impulse = impulse
         break
 
     if not chosen:
-        return "no_liquid_pair"
+        return "pair_on_stop_ban" if saw_ban else "no_coin_impulse"
 
     pair, quote = chosen
     is_buy = direction == "LONG"
@@ -367,6 +450,8 @@ def _open_entry(mode: str, cfg: dict) -> str | None:
         "protocol": cfg.get("protocol_target", "future_legacy"),
         "buy_pressure_pct": float(MARKET_STATE.get("buy_pressure_pct", 50.0)),
         "sell_pressure_pct": float(MARKET_STATE.get("sell_pressure_pct", 50.0)),
+        "coin_impulse_pct": round(float(chosen_impulse or 0.0), 4),
+        "btc_impulse_pct": coin_impulse_pct("BTC/USDT", float(cfg.get("coin_confirm_seconds", 30))),
         "recovery_started_at": None,
     }
     now_str = _now_iso()
@@ -399,7 +484,8 @@ def _open_entry(mode: str, cfg: dict) -> str | None:
         "legacy_scalp",
         f"[{ACCT_ID}] PAPER ENTRY: {direction} on {pair} at ${fill:,.4f} "
         f"(Margin: ${margin:.2f} @ {lev}x | fee ${entry_fee:.3f}) | "
-        f"Trigger: PRESSURE sell={ctx['sell_pressure_pct']:.1f}% buy={ctx['buy_pressure_pct']:.1f}%",
+        f"Scalp: sell={ctx['sell_pressure_pct']:.1f}% coin={ctx['coin_impulse_pct']:+.2f}% "
+        f"in {float(cfg.get('coin_confirm_seconds', 30)):.0f}s",
     )
     return None
 
@@ -414,6 +500,7 @@ def run_legacy_scalp_tick() -> str:
         return "Legacy scalp paper-only: LIVE mode ignored."
 
     mode = "PAPER"
+    _watch_btc(cfg)
     if _macro_halted():
         # Flatten open legacy paper trades on macro halt
         opens = execute_query(

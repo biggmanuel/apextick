@@ -225,8 +225,8 @@ def evaluate_futures_setup(
     Evaluates one altcoin's 1h chart metrics against the MTF + market-structure strategy:
       - Setup A (PB): Macro + 1h EMA9/21/50 trend alignment + ADX >= MIN_ADX + pullback to EMA21 + reversal bar.
       - Setup B (BRK): Macro + 1h EMA21/50 trend alignment + ADX >= MIN_ADX + 24h high/low breakout.
-      - Structure gate (default ON): price must sit in a matching OB/FVG (BULLISH for LONG, BEARISH for SHORT).
-        When structure_stop_preferred, SL/TP are anchored to the zone edge (structural stop).
+      - A matching OB/FVG is used as the stop when price is sitting in one.
+        It is not required. A clean trend with an ATR stop is still a trade.
     Returns a candidate dict with direction, setup_type, sl, hard_sl, tp1, tp2, score, reason, or None.
     """
     btc_dir = btc_macro.get("direction", "NEUTRAL")

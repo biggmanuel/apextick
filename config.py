@@ -116,9 +116,9 @@ FUTURES_CONFIG = {
     "block_if_held_in_spot": True,   # Cross-engine guard: don't double-expose same coin
     "powder_keg_score_bonus": 10.0,  # Priority boost when oi_spot_ratio >= POWDER_KEG min
     "smc_confluence_bonus": 5.0,     # Priority boost when an aligned SMC zone is at price
-    # Market structure is a hard gate (not just a score bonus): MTF trend/breakout
-    # may fire only when price is inside a matching OB/FVG. Stop prefers the zone edge.
-    "require_market_structure": True,
+    # A zone improves the stop when price is sitting in one. It does not block a
+    # valid trend: five days of no_trend_structure_setup was the book sitting on +$21.
+    "require_market_structure": False,
     "structure_stop_preferred": True,
 
     # --- Risk Controls ---
@@ -156,31 +156,38 @@ LEGACY_SCALP_CONFIG = {
     "leverage": 10,
     "margin_mode": "cross",
     "fixed_margin_usdt": 5.0,            # Jimmy-like tiny ticket
-    "max_open_positions": 4,
+    "max_open_positions": 1,             # One idea. Four shorts was the same BTC bet four times.
     "fee_pct": 0.05,
     "paper_slippage_pct": 0.02,
     "prefer_short": True,                # Tape is short-heavy (HF ~94% short in the studied window)
     "loop_seconds": 1,
     "max_hold_seconds": 90,              # HF holds are usually 20–90s, not hours
     "timeout_min_fav_pct": 0.40,         # after max hold, exit if not already clearly green
-    # Don't short a green BTC hour (that was the live bleed). Exact HF entry is still unknown.
-    "block_short_if_btc_1h_green_pct": 0.15,
+    # Scalp clock is seconds. Don't short while BTC itself is ticking up right now.
+    "btc_block_if_up_pct": 0.08,
     "paper_only": True,                  # Never place LIVE orders from this engine
     "min_volume_24h_usd": 20_000_000,
     "account_entry_cooldown_seconds": 45,
     "pair_cooldown_seconds": 180,
+    "pair_stop_ban_count": 2,            # Two candle stops and that coin is benched
+    "pair_stop_ban_seconds": 900,        # 15 minutes — a scalp pause, not a swing timeout
     "skip_bases": ["BTC", "ETH", "BNB"],
     # Exits (price %, not leveraged)
     "candle_sl_pct": 0.35,
+    "hard_cut_pct": 0.55,                # Past this, the bounce thesis is dead — cut now, no 45s wait
     "peak_levels_pct": [2.3, 2.7, 3.6, 4.0, 5.0, 5.7],
     "peak_pullback_pct": 1.07,
     "sl_recovery_max_seconds": 45,
     "sl_recovery_exit_abs_pct": 0.10,    # back within 0.10% of entry → recovery exit
     "weak_recovery_min_pct": 1.80,
-    # Entry v1: BTC trade-pressure bias (refine with fill forensics later)
-    "entry_min_sell_pressure_pct": 55.0,
-    "entry_max_buy_pressure_pct": 45.0,
-    "entry_min_buy_pressure_pct": 55.0,  # for LONGs if prefer_short is off
+    # Scalper pre-trade, on the last half-minute — not the 1h chart.
+    # 55% BTC sell was firing on a 59% tape and shorting whatever was liquid.
+    "entry_min_sell_pressure_pct": 70.0,
+    "entry_max_buy_pressure_pct": 30.0,
+    "entry_min_buy_pressure_pct": 70.0,  # for LONGs if prefer_short is off
+    "coin_confirm_seconds": 30,          # the coin's own last 30 seconds
+    "coin_confirm_min_pct": 0.12,        # impulse has started
+    "coin_confirm_max_pct": 1.20,        # impulse is not already over — don't chase
     "pressure_max_age_seconds": 30,
 }
 

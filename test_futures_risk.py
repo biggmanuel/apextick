@@ -73,7 +73,7 @@ check("LONG does not use BEARISH zone", not ok, reason)
 ok, reason, _ = F.check_micro_structure("AAA/USDT", 50.0, "LONG")
 check("price far from any zone -> no_zone_at_price", (not ok) and reason == "no_zone_at_price", reason)
 
-# ---- 1b. Market structure is required for MTF entries (trend alone is not enough)
+# ---- 1b. A clean trend is a trade. A zone improves the stop; it does not veto the setup.
 btc_macro = {"direction": "BULLISH", "ema_spread_pct": 2.6, "adx14": 31.0}
 # Valid breakout regime at price > 24h high, but NO zone on this pair
 pair("NOSMC/USDT", price=103.5, atr=1.2)
@@ -84,7 +84,10 @@ cand_none = F.evaluate_futures_setup(
     q("SELECT * FROM market_regimes WHERE pair='NOSMC/USDT'", fetch_one=True),
     btc_macro, oi_spot_ratio=6.0,
 )
-check("MTF breakout WITHOUT structure zone is rejected", cand_none is None)
+check("MTF breakout WITHOUT a zone still trades, with the ATR stop",
+      cand_none is not None and cand_none["setup_type"] == "BRK"
+      and cand_none["structure_stop"] is False and cand_none["smc_confluence"] is False,
+      str(cand_none))
 
 zone("NOSMC/USDT", "BULLISH", 101.0, 104.0)
 cand_ok = F.evaluate_futures_setup(
@@ -166,7 +169,7 @@ if t:
     check("entry_context records MTF + structure metadata (BRK, smc, structure_stop)",
           ctx.get("setup_type") == "BRK" and ctx.get("smc_confluence") is True
           and ctx.get("powder_keg") is True and ctx.get("structure_stop") is True
-          and ctx.get("require_market_structure") is True, str(ctx))
+          and ctx.get("require_market_structure") is False, str(ctx))
     check("structural stop uses zone edge (BRK1 bottom 101.0)",
           abs(float(t["current_sl"]) - 101.0) < 1e-9, f"sl={t['current_sl']}")
 

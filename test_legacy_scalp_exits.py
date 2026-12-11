@@ -40,7 +40,13 @@ reason, _ = decide_exit(
     direction="SHORT", entry=100.0, price=100.40, watermark=100.0,
     seconds_open=20, recovery_started_at=None, now_ts=1000.0,
 )
-check("later adverse starts recovery (no exit yet)", reason is None, reason)
+check("0.40% adverse stays inside the bounce band", reason is None, reason)
+
+reason, _ = decide_exit(
+    direction="SHORT", entry=100.0, price=100.80, watermark=100.0,
+    seconds_open=20, recovery_started_at=None, now_ts=1000.0,
+)
+check("0.80% blow-through cuts immediately", reason == "CANDLE_SL_REACHED", reason)
 
 reason, _ = decide_exit(
     direction="SHORT", entry=100.0, price=100.40, watermark=100.0,
