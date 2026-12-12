@@ -452,6 +452,123 @@ def api_legacy_statistics():
     stats["engine"] = "legacy_scalp"
     return jsonify(stats)
 
+
+def _scalp_result_label(close_type: str) -> str:
+    raw = str(close_type or "").strip()
+    up = raw.upper()
+    if up.startswith("PEAK_"):
+        parts = up.split("_")
+        level = parts[1] if len(parts) > 1 and parts[1].isdigit() else ""
+        return f"Peak {level}".strip()
+    if "CANDLE_SL" in up:
+        return "Candle stop"
+    if "WEAK" in up:
+        return "Weak bounce"
+    if "RECOVERY" in up:
+        return "Bounce out"
+    if "TIME" in up:
+        return "Time stop"
+    if "MANUAL" in up:
+        return "Manual"
+    if "HALT" in up:
+        return "Halted"
+    return raw or "Closed"
+
+
+def _price_move_pct(direction: str, entry, exit_px):
+    try:
+        entry_f = float(entry)
+        exit_f = float(exit_px)
+    except (TypeError, ValueError):
+        return None
+    if entry_f <= 0 or exit_f <= 0:
+        return None
+    if str(direction or "").upper() == "SHORT":
+        return (entry_f - exit_f) / entry_f * 100.0
+    return (exit_f - entry_f) / entry_f * 100.0
+
+
+def _hold_seconds(opened_at, closed_at):
+    try:
+        opened = datetime.fromisoformat(str(opened_at).replace("Z", "+00:00"))
+        closed = datetime.fromisoformat(str(closed_at).replace("Z", "+00:00"))
+        return max(0, int((closed - opened).total_seconds()))
+    except Exception:
+        return None
+
+
+@app.route("/api/legacy/trades", methods=["GET"])
+def api_legacy_trades():
+    """Closed legacy scalp trades, newest first. Pass before_id to load the next older page."""
+    current_mode = get_trade_mode()
+    try:
+        limit = int(request.args.get("limit", 40))
+    except (TypeError, ValueError):
+        limit = 40
+    limit = max(1, min(limit, 100))
+    before_raw = request.args.get("before_id")
+    before_id = None
+    if before_raw not in (None, ""):
+        try:
+            before_id = int(before_raw)
+        except (TypeError, ValueError):
+            return jsonify({"error": "before_id must be an integer"}), 400
+
+    total_row = execute_query(
+        """SELECT COUNT(*) AS c FROM futures_trades
+           WHERE status = 'CLOSED' AND trade_mode = ? AND account_id = ?""",
+        (current_mode, LEGACY_SCALP_ACCOUNT),
+        fetch_one=True,
+    )
+    total = int(total_row["c"] or 0) if total_row else 0
+    cols = """id, pair, direction, entry_price, exit_price, leverage, margin_usdt,
+              pnl_usdt, pnl_pct, close_type, opened_at, closed_at"""
+    if before_id is None:
+        rows = execute_query(
+            f"""SELECT {cols} FROM futures_trades
+                WHERE status = 'CLOSED' AND trade_mode = ? AND account_id = ?
+                ORDER BY id DESC LIMIT ?""",
+            (current_mode, LEGACY_SCALP_ACCOUNT, limit + 1),
+            fetch_all=True,
+        ) or []
+    else:
+        rows = execute_query(
+            f"""SELECT {cols} FROM futures_trades
+                WHERE status = 'CLOSED' AND trade_mode = ? AND account_id = ? AND id < ?
+                ORDER BY id DESC LIMIT ?""",
+            (current_mode, LEGACY_SCALP_ACCOUNT, before_id, limit + 1),
+            fetch_all=True,
+        ) or []
+    has_more = len(rows) > limit
+    rows = [dict(r) for r in rows[:limit]]
+    trades = []
+    for row in rows:
+        move = _price_move_pct(row.get("direction"), row.get("entry_price"), row.get("exit_price"))
+        trades.append({
+            "id": row["id"],
+            "pair": row["pair"],
+            "direction": row["direction"],
+            "entry_price": row.get("entry_price"),
+            "exit_price": row.get("exit_price"),
+            "leverage": row.get("leverage"),
+            "margin_usdt": row.get("margin_usdt"),
+            "pnl_usdt": round(float(row.get("pnl_usdt") or 0.0), 4),
+            "pnl_pct": round(float(row.get("pnl_pct") or 0.0), 2),
+            "price_move_pct": None if move is None else round(move, 3),
+            "hold_seconds": _hold_seconds(row.get("opened_at"), row.get("closed_at")),
+            "close_type": row.get("close_type"),
+            "result": _scalp_result_label(row.get("close_type")),
+            "opened_at": row.get("opened_at"),
+            "closed_at": row.get("closed_at"),
+        })
+    return jsonify({
+        "trades": trades,
+        "total": total,
+        "limit": limit,
+        "has_more": has_more,
+        "next_before_id": trades[-1]["id"] if trades and has_more else None,
+    })
+
 @app.route("/api/positions", methods=["GET"])
 def api_positions():
     current_mode = get_trade_mode()
@@ -715,9 +832,9 @@ def api_trades():
     fut_exits = execute_query("""
         SELECT pair, 'FUTURES' as type, direction, exit_price, pnl_usdt as realized_pnl, close_type, pnl_pct, closed_at, account_id
         FROM futures_trades
-        WHERE status = 'CLOSED' AND trade_mode = ?
+        WHERE status = 'CLOSED' AND trade_mode = ? AND account_id != ?
         ORDER BY closed_at DESC LIMIT 200
-    """, (current_mode,), fetch_all=True)
+    """, (current_mode, LEGACY_SCALP_ACCOUNT), fetch_all=True)
     if fut_exits:
         for row in fut_exits:
             # sqlite Row may be immutable dict-like; normalize via rebuild in jsonify path

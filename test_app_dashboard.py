@@ -82,6 +82,7 @@ if os.path.exists("templates/dashboard.html"):
     check("dashboard page renders (HTTP 200, bot name filled in)", r.status_code == 200 and "{{" not in page and "ApexTick" in page, f"{r.status_code}")
     check("page ships the confirmation modal and no prompt()/alert() boxes", 'id="modal"' in page and "prompt(" not in page and "alert(" not in page)
     check("page escapes server data before innerHTML (esc helper present)", "const esc =" in page)
+    check("legacy record is its own table with load-older", 'id="legacy-record"' in page and "loadOlderLegacy" in page)
 
 # ---------------- new fields the dashboard page uses
 st = client.get("/api/status").get_json()
@@ -188,6 +189,29 @@ check("status exposes btc_ema_trend, btc_market_state, futures_bot_state (CAUTIO
       str({k: st2.get(k) for k in ("btc_ema_trend", "btc_market_state", "futures_bot_state")}))
 sent = client.get("/api/btc-sentiment").get_json()
 check("btc-sentiment exposes ema_trend and market_state", "ema_trend" in sent and sent.get("market_state") == "CHOP", str(sent))
+
+# ---------------- legacy scalp record is paged and kept off the MTF exit list
+LEG = "Legacy_Scalp_Paper_150"
+opened0 = datetime.now(timezone.utc) - timedelta(minutes=5)
+samples = [
+    ("SOL/USDT", "SHORT", 100.0, 97.6, 0.60, 12.0, "PEAK_1_TP_REACHED", 28),
+    ("XRP/USDT", "SHORT", 0.50, 0.502, -0.22, -4.4, "CANDLE_SL_REACHED", 12),
+    ("AVAX/USDT", "LONG", 10.0, 10.25, 1.10, 22.0, "PEAK_2_TP_REACHED", 19),
+]
+for i, (pair, direction, entry, exit_px, pnl, pnl_pct, close_type, hold) in enumerate(samples):
+    opened = opened0 + timedelta(seconds=i * 40)
+    closed = opened + timedelta(seconds=hold)
+    q("""INSERT INTO futures_trades (account_id,pair,trade_mode,direction,status,entry_price,exit_price,margin_usdt,remaining_margin_usdt,notional_usdt,leverage,pnl_usdt,pnl_pct,close_type,opened_at,closed_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+      (LEG, pair, "PAPER", direction, "CLOSED", entry, exit_px, 5, 0, 50, 10, pnl, pnl_pct, close_type, opened.isoformat(), closed.isoformat()), commit=True)
+page1 = client.get("/api/legacy/trades?limit=2").get_json()
+check("legacy record page is newest-first and says more remain", page1["total"] == 3 and page1["has_more"] is True and len(page1["trades"]) == 2 and page1["trades"][0]["pair"] == "AVAX/USDT", str(page1))
+check("legacy record names the exit and the price move", page1["trades"][0]["result"] == "Peak 2" and abs(page1["trades"][0]["price_move_pct"] - 2.5) < 0.01 and page1["trades"][0]["hold_seconds"] == 19, str(page1["trades"][0]))
+older = client.get("/api/legacy/trades?limit=2&before_id=%s" % page1["trades"][-1]["id"]).get_json()
+check("legacy record next page is the older trade and then stops", older["has_more"] is False and len(older["trades"]) == 1 and older["trades"][0]["result"] == "Peak 1", str(older))
+check("bad before_id is rejected", client.get("/api/legacy/trades?before_id=nope").status_code == 400)
+mtf_pairs = {h["pair"] for h in client.get("/api/trades").get_json()["futures_trades"]}
+check("MTF exit list does not include the legacy book", "AVAX/USDT" not in mtf_pairs and "SOL/USDT" not in mtf_pairs, str(sorted(mtf_pairs)))
 
 print("\nFAILED:", fails if fails else "none")
 sys.exit(1 if fails else 0)

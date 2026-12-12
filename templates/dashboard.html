@@ -247,6 +247,16 @@
         .perf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(135px, 1fr)); gap: 10px; }
         .perf-tile { background: rgba(255,255,255,0.02); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 12px; }
         .perf-tile.wide { grid-column: span 2; }
+        .record-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 4px; flex-wrap: wrap; }
+        .record-title { font-size: 1rem; font-weight: 700; color: var(--accent-cyan); }
+        .record-meta { font-size: 0.75rem; color: var(--text-muted); font-family: var(--font-mono); }
+        .record-note { font-size: 0.75rem; color: var(--text-muted); margin-bottom: 12px; line-height: 1.4; }
+        .record-scroll { max-height: 440px; overflow: auto; border: 1px solid var(--border-subtle); border-radius: 8px; }
+        .record-scroll table { min-width: 920px; }
+        .record-scroll thead th { position: sticky; top: 0; background: #0e1422; z-index: 1; }
+        .record-more { text-align: center; padding: 12px; font-size: 0.75rem; color: var(--text-muted); }
+        .record-load { background: transparent; color: var(--accent-cyan); border: 1px solid var(--accent-cyan); border-radius: 8px; padding: 6px 14px; font-weight: 700; cursor: pointer; font-size: 0.75rem; }
+        .record-load:hover { background: rgba(0, 212, 255, 0.12); }
         .perf-label { font-size: 0.65rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-muted); }
         .perf-value { font-size: 1.15rem; font-weight: 700; font-family: var(--font-mono); margin-top: 2px; }
         .perf-sub { font-size: 0.68rem; color: var(--text-muted); margin-top: 3px; line-height: 1.35; }
@@ -417,7 +427,7 @@
         
         <!-- Futures History Table -->
         <div class="table-container" style="margin-bottom: 0;">
-            <div style="font-size: 1rem; color: var(--text-primary); font-weight: 700; margin-bottom: 16px;">FUTURES EXITS</div>
+            <div style="font-size: 1rem; color: var(--text-primary); font-weight: 700; margin-bottom: 16px;">MTF FUTURES EXITS</div>
             <table>
                 <thead>
                     <tr>
@@ -452,6 +462,36 @@
                     <!-- Injected via JS -->
                 </tbody>
             </table>
+        </div>
+    </div>
+
+    <div class="table-container" id="legacy-record">
+        <div class="record-head">
+            <div class="record-title">LEGACY SCALP RECORD</div>
+            <div class="record-meta" id="legacy-record-meta">Loading...</div>
+        </div>
+        <div class="record-note">This book only. Times are Lagos. Scroll to the bottom and it loads the next page of older trades.</div>
+        <div class="record-scroll" id="legacy-record-scroll">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Closed</th>
+                        <th>Pair</th>
+                        <th>Side</th>
+                        <th>Entry</th>
+                        <th>Exit</th>
+                        <th>Hold</th>
+                        <th>Move</th>
+                        <th>On margin</th>
+                        <th>Result</th>
+                        <th>PnL</th>
+                    </tr>
+                </thead>
+                <tbody id="legacy-record-tbody">
+                    <tr><td colspan="10" style="text-align:center; color: var(--text-muted);">Loading the scalp record...</td></tr>
+                </tbody>
+            </table>
+            <div class="record-more" id="legacy-record-more"></div>
         </div>
     </div>
 
@@ -876,12 +916,114 @@
             '</tr>';
     }
 
+    const LEGACY_PAGE = 40;
+    let legacyRows = [];
+    let legacyTotal = 0;
+    let legacyHasMore = false;
+    let legacyLoading = false;
+    let legacyReady = false;
+
+    function lagosTime(iso) {
+        const d = new Date(iso);
+        if (!iso || Number.isNaN(d.getTime())) return '--';
+        return new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Africa/Lagos',
+            day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+        }).format(d);
+    }
+
+    function holdLabel(sec) {
+        if (sec == null || !Number.isFinite(Number(sec))) return '--';
+        sec = Math.max(0, Math.round(Number(sec)));
+        if (sec < 60) return sec + 's';
+        const m = Math.floor(sec / 60);
+        const s = sec % 60;
+        if (m < 60) return m + 'm ' + String(s).padStart(2, '0') + 's';
+        const h = Math.floor(m / 60);
+        return h + 'h ' + (m % 60) + 'm';
+    }
+
+    function legacyRecordRow(h) {
+        const pnl = num(h.pnl_usdt);
+        const move = h.price_move_pct == null ? null : num(h.price_move_pct);
+        const roi = num(h.pnl_pct);
+        const cls = pnl >= 0 ? 'text-profit' : 'text-loss';
+        const side = String(h.direction || '').toUpperCase();
+        const sideCls = side === 'LONG' ? 'long' : (side === 'SHORT' ? 'short' : 'spot');
+        const moveCell = move == null ? '--' : ((move >= 0 ? '+' : '') + move.toFixed(2) + '%');
+        const moveCls = move == null ? '' : (move >= 0 ? 'text-profit' : 'text-loss');
+        return '<tr>' +
+            '<td class="font-mono" style="font-size:0.75rem; color:var(--text-muted);">' + esc(lagosTime(h.closed_at)) + '</td>' +
+            '<td style="font-weight:700;">' + esc(h.pair) + '</td>' +
+            '<td><span class="tag ' + sideCls + '">' + esc(side || '?') + '</span></td>' +
+            '<td class="font-mono">$' + formatPrice(h.entry_price) + '</td>' +
+            '<td class="font-mono">$' + formatPrice(h.exit_price) + '</td>' +
+            '<td class="font-mono" style="font-size:0.8rem;">' + esc(holdLabel(h.hold_seconds)) + '</td>' +
+            '<td class="font-mono ' + moveCls + '">' + esc(moveCell) + '</td>' +
+            '<td class="font-mono ' + cls + '">' + (roi >= 0 ? '+' : '') + roi.toFixed(1) + '%</td>' +
+            '<td>' + esc(h.result || 'Closed') + '</td>' +
+            '<td class="font-mono ' + cls + '">' + signedUsd(pnl) + '</td>' +
+            '</tr>';
+    }
+
+    function renderLegacyRecord() {
+        const body = $('legacy-record-tbody');
+        const more = $('legacy-record-more');
+        if (!body) return;
+        const keep = $('legacy-record-scroll') ? $('legacy-record-scroll').scrollTop : 0;
+        body.innerHTML = legacyRows.length
+            ? legacyRows.map(legacyRecordRow).join('')
+            : '<tr><td colspan="10" style="text-align:center; color:var(--text-muted);">No closed scalp trades yet.</td></tr>';
+        setText('legacy-record-meta', legacyRows.length ? ('Showing ' + legacyRows.length + ' of ' + legacyTotal) : 'No closes yet');
+        if (more) {
+            if (legacyLoading) more.textContent = 'Loading older trades…';
+            else if (!legacyRows.length) more.textContent = '';
+            else if (legacyHasMore) more.innerHTML = '<button type="button" class="record-load" id="legacy-load-more">Load older</button>';
+            else more.textContent = 'End of the record';
+            const btn = $('legacy-load-more');
+            if (btn) btn.addEventListener('click', () => loadOlderLegacy());
+        }
+        const box = $('legacy-record-scroll');
+        if (box) box.scrollTop = keep;
+    }
+
+    function absorbLegacy(data) {
+        const incoming = (data && data.trades) || [];
+        const byId = new Map(legacyRows.map((r) => [r.id, r]));
+        incoming.forEach((r) => byId.set(r.id, r));
+        legacyRows = Array.from(byId.values()).sort((a, b) => b.id - a.id);
+        legacyTotal = num(data.total, legacyTotal);
+        if (!legacyReady) legacyHasMore = !!data.has_more;
+        legacyReady = true;
+        renderLegacyRecord();
+    }
+
+    async function loadOlderLegacy() {
+        if (!legacyHasMore || legacyLoading || !legacyRows.length) return;
+        legacyLoading = true;
+        renderLegacyRecord();
+        const before = legacyRows[legacyRows.length - 1].id;
+        try {
+            const data = await getJSON('/api/legacy/trades?limit=' + LEGACY_PAGE + '&before_id=' + encodeURIComponent(before));
+            const seen = new Set(legacyRows.map((r) => r.id));
+            (data.trades || []).forEach((r) => { if (!seen.has(r.id)) legacyRows.push(r); });
+            legacyRows.sort((a, b) => b.id - a.id);
+            legacyTotal = num(data.total, legacyTotal);
+            legacyHasMore = !!data.has_more;
+        } catch (e) {
+            console.error('Legacy record page failed:', e);
+        } finally {
+            legacyLoading = false;
+            renderLegacyRecord();
+        }
+    }
+
     function renderHistory(hist) {
         const fut = hist.futures_trades || [];
         const spot = hist.spot_trades || [];
         $('futures-history-tbody').innerHTML = fut.length ? fut.map((h) =>
             historyRow(h, num(h.pnl_pct != null ? h.pnl_pct : h.profit_pct),
-                '<td class="font-mono" style="font-size:0.75rem;">' + esc((h.engine === 'legacy_scalp' ? 'SCALP · ' : '') + (h.close_type || 'UNKNOWN')) + '</td>',
+                '<td class="font-mono" style="font-size:0.75rem;">' + esc(h.close_type || 'UNKNOWN') + '</td>',
                 directionCell(h.direction))).join('') :
             '<tr><td colspan="6" style="text-align: center; color: var(--text-muted);">No closed futures trades yet.</td></tr>';
         $('spot-history-tbody').innerHTML = spot.length ? spot.map((h) =>
@@ -990,7 +1132,7 @@
                 ['status', '/api/status'], ['sent', '/api/btc-sentiment'], ['spot', '/api/statistics'],
                 ['fut', '/api/futures/statistics'], ['legacy', '/api/legacy/statistics'], ['pos', '/api/positions']
             ];
-            if (slow) jobs.push(['powder', '/api/market/powder-keg'], ['smc', '/api/market/smc-zones'], ['hist', '/api/trades'], ['perf', '/api/performance']);
+            if (slow) jobs.push(['powder', '/api/market/powder-keg'], ['smc', '/api/market/smc-zones'], ['hist', '/api/trades'], ['perf', '/api/performance'], ['legTrades', '/api/legacy/trades?limit=' + LEGACY_PAGE]);
             if (logs) jobs.push(['logs', '/api/logs']);
 
             const settled = await Promise.allSettled(jobs.map((j) => getJSON(j[1])));
@@ -1005,6 +1147,7 @@
             if (R.powder) safe(() => renderPowder(R.powder));
             if (R.smc) safe(() => renderSmc(R.smc));
             if (R.hist) safe(() => renderHistory(R.hist));
+            if (R.legTrades) safe(() => absorbLegacy(R.legTrades));
             if (R.perf) safe(() => renderPerformance(R.perf));
             if (R.logs) safe(() => renderLogs(R.logs));
             if (R.status || R.pos) lastOk = Date.now();
@@ -1022,6 +1165,12 @@
         if (!document.hidden) await fetchData(false);
         updateDataBadge();
         setTimeout(loop, 3000);
+    }
+    const legacyBox = $('legacy-record-scroll');
+    if (legacyBox) {
+        legacyBox.addEventListener('scroll', () => {
+            if (legacyBox.scrollTop + legacyBox.clientHeight >= legacyBox.scrollHeight - 64) loadOlderLegacy();
+        });
     }
     document.addEventListener('visibilitychange', () => { if (!document.hidden) fetchData(true); });
     setInterval(updateDataBadge, 1000);
