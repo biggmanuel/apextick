@@ -20,6 +20,21 @@ C.LEGACY_SCALP_CONFIG["paper_slippage_pct"] = 0.0
 import legacy_scalp_engine as L
 from btc_decline_signal import MARKET_STATE
 
+def _falling(_pair):
+    px = 100.0
+    rows = []
+    for i in range(20):
+        o = px
+        c = px * 0.997
+        rows.append([i, o, o, c, c, 1000.0])
+        px = c
+    return rows
+
+def _flat(_pair):
+    return [[i, 100.0, 100.0, 100.0, 100.0, 1000.0] for i in range(20)]
+
+L.set_kline_fetcher(_flat)
+
 MARKET_STATE["prices_ts"] = time.time() + 10**9
 MARKET_STATE["pressure_ts"] = time.time()
 MARKET_STATE["buy_pressure_pct"] = 22.0
@@ -57,17 +72,19 @@ q("INSERT OR REPLACE INTO bot_settings (key,value,updated_at) VALUES ('macro_hal
 seed_move("BTC/USDT", 100.0, 100.0)
 msg_flat = L.run_legacy_scalp_tick()
 n_flat = q("SELECT COUNT(*) c FROM futures_trades WHERE account_id = ? AND status='OPEN'", (ACCT,), fetch_one=True)["c"]
-check("flat coin is not shorted just because BTC sell tape is heavy", n_flat == 0 and "no_coin_impulse" in str(msg_flat), msg_flat)
+check("flat coin is not shorted just because BTC sell tape is heavy", n_flat == 0 and "no_coin_pressure" in str(msg_flat), msg_flat)
 
-# SOL has already started down, and has not already dumped the whole move. BTC is flat.
+# SOL's own 15m candles are red and already down. BTC is flat. Last 30s is a small dip, not a chase.
+L.set_kline_fetcher(_falling)
 seed_move("BTC/USDT", 100.0, 100.0)
-seed_move("SOL/USDT", 100.30, 100.0)
+seed_move("SOL/USDT", 100.15, 100.0)
 msg = L.run_legacy_scalp_tick()
 t = q("SELECT * FROM futures_trades WHERE account_id = ? AND status = 'OPEN'", (ACCT,), fetch_one=True)
-check("scalp SHORT opens only after the coin itself has started down", t is not None and t["direction"] == "SHORT" and t["pair"] == "SOL/USDT", f"{msg} {t}")
+check("scalp SHORT opens when the coin's own 15m pressure is heavy", t is not None and t["direction"] == "SHORT" and t["pair"] == "SOL/USDT", f"{msg} {t}")
 if t:
     ctx = json.loads(t["entry_context"])
     check("entry_context tagged engine=legacy_scalp", ctx.get("engine") == "legacy_scalp", str(ctx))
+    check("entry records the coin's 15m blend", float(ctx.get("blend15") or 0) <= -1.0, str(ctx))
     check("tiny ~$5 margin ticket", abs(float(t["margin_usdt"]) - 5.0) < 1e-9, str(t["margin_usdt"]))
 
 # Favorable move then pullback → PEAK exit
@@ -129,16 +146,42 @@ MARKET_STATE["live_prices"]["SOL/USDT"] = 100.0
 q("UPDATE trading_pairs SET volume_24h_usd = 1e9 WHERE pair = 'SOL/USDT'", commit=True)
 msg_block = L.run_legacy_scalp_tick()
 n_open = q("SELECT COUNT(*) c FROM futures_trades WHERE account_id = ? AND status='OPEN'", (ACCT,), fetch_one=True)["c"]
-check("BTC ticking up blocks the scalp short", n_open == 0 and "no_pressure" in str(msg_block), msg_block)
+check("BTC ticking up blocks the scalp short", n_open == 0 and "btc_against" in str(msg_block), msg_block)
 
 # A move that already ran past 1.2% is chased, not taken.
 L.clear_tape()
+q("UPDATE trading_pairs SET volume_24h_usd = 1e6 WHERE pair = 'XRP/USDT'", commit=True)
+q("UPDATE trading_pairs SET volume_24h_usd = 1e9 WHERE pair = 'SOL/USDT'", commit=True)
 seed_move("BTC/USDT", 100.0, 99.95)
 MARKET_STATE["live_prices"]["BTC/USDT"] = 99.95
 seed_move("SOL/USDT", 102.0, 100.0)
+MARKET_STATE["live_prices"]["SOL/USDT"] = 100.0
 msg_chase = L.run_legacy_scalp_tick()
 n_chase = q("SELECT COUNT(*) c FROM futures_trades WHERE account_id = ? AND status='OPEN'", (ACCT,), fetch_one=True)["c"]
-check("a coin that already dumped is not chased", n_chase == 0 and "no_coin_impulse" in str(msg_chase), msg_chase)
+check("a coin that already dumped is not chased", n_chase == 0 and "chasing" in str(msg_chase), msg_chase)
+
+# Both sides. A coin whose own 15m candles are green opens a long when shorts are not forced.
+def _rising(_pair):
+    px = 100.0
+    rows = []
+    for i in range(20):
+        o = px
+        c = px * 1.003
+        rows.append([i, o, max(o, c), min(o, c), c, 1000.0])
+        px = c
+    return rows
+
+q("DELETE FROM futures_trades WHERE account_id = ? AND status = 'OPEN'", (ACCT,), commit=True)
+L.clear_tape()
+C.LEGACY_SCALP_CONFIG["prefer_short"] = False
+L.set_kline_fetcher(_rising)
+seed_move("BTC/USDT", 100.0, 100.0)
+MARKET_STATE["live_prices"]["BTC/USDT"] = 100.0
+seed_move("SOL/USDT", 100.0, 100.15)
+MARKET_STATE["live_prices"]["SOL/USDT"] = 100.15
+msg_long = L.run_legacy_scalp_tick()
+t_long = q("SELECT * FROM futures_trades WHERE account_id = ? AND status='OPEN'", (ACCT,), fetch_one=True)
+check("coin buy pressure opens a LONG", t_long is not None and t_long["direction"] == "LONG", f"{msg_long} {t_long}")
 
 print("\nFAILED:", fails if fails else "none")
 sys.exit(1 if fails else 0)

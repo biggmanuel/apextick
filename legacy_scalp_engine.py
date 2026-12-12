@@ -1,15 +1,16 @@
 """
 HyperFlow future_legacy-style PAPER scalp engine.
 
-Separate account from the MTF Futures sniper. This book is a scalper: it decides
-on the last half-minute of BTC and of the coin itself, then it is out within
-about 90 seconds. It does not wait on the 1h chart.
+Separate account from the MTF Futures sniper. This book is a scalper: the coin's
+own 5m/15m pressure picks the side, and the trade is over within about 90 seconds.
 
 Before a ticket:
-  - BTC sell tape is actually heavy, and BTC is not ticking up right now
-  - this coin has already started the move, and has not already finished it
-  - one open scalp, not four copies of the same twitch
-  - a coin that just candle-stopped twice is left alone for 15 minutes
+  - that coin's 15m sell or buy pressure is extreme, and the 5m window agrees
+  - the 15m blend has already moved at least 1% that way
+  - BTC is not ticking hard the other way
+  - the last 30 seconds have not already run the move (no chase)
+  - one open scalp
+  - a coin that just candle-stopped twice sits out for 15 minutes
 The stop is a scalp stop: 0.35% can still try a quick bounce, past 0.55% it is cut.
 LIVE orders are intentionally never sent from this module.
 """
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import json
 import time
+import urllib.request
 from collections import deque
 from datetime import datetime, timedelta, timezone
 
@@ -24,11 +26,14 @@ from btc_decline_signal import MARKET_STATE, get_fresh_price
 from config import LEGACY_SCALP_CONFIG
 from database import add_log, execute_query, execute_update_rowcount
 from legacy_scalp_exits import decide_exit, favorable_move_pct, update_watermark
+from legacy_scalp_pressure import pick_side, score_klines
 
 ENGINE_TAG = "legacy_scalp"
 ACCT_ID = str(LEGACY_SCALP_CONFIG.get("account_id") or "Legacy_Scalp_Paper_150")
 # pair -> deque[(ts, price)] of the last few minutes. Scalp memory, not a chart.
 _tape: dict[str, deque] = {}
+_kline_cache: dict[str, tuple[float, list]] = {}
+_kline_fetcher = None
 
 
 def _cfg() -> dict:
@@ -64,8 +69,48 @@ def note_tape(pair: str, price: float, now: float | None = None) -> None:
 def clear_tape(pair: str | None = None) -> None:
     if pair is None:
         _tape.clear()
+        _kline_cache.clear()
     else:
         _tape.pop(pair, None)
+        _kline_cache.pop(pair, None)
+
+
+def set_kline_fetcher(fn) -> None:
+    """Tests inject candles. Live uses Binance 1m klines."""
+    global _kline_fetcher
+    _kline_fetcher = fn
+    _kline_cache.clear()
+
+
+def _fetch_binance_1m(pair: str) -> list:
+    symbol = pair.replace("/", "")
+    url = (
+        "https://data-api.binance.vision/api/v3/klines"
+        f"?symbol={symbol}&interval=1m&limit=20"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "ApexTick-Scalp/1.0"})
+    with urllib.request.urlopen(req, timeout=4) as resp:
+        batch = json.loads(resp.read().decode())
+    return [
+        [int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])]
+        for k in batch
+    ]
+
+
+def load_klines(pair: str) -> list:
+    now = time.time()
+    hit = _kline_cache.get(pair)
+    if hit and now - hit[0] < 45:
+        return hit[1]
+    rows: list = []
+    try:
+        rows = list(_kline_fetcher(pair) if _kline_fetcher else _fetch_binance_1m(pair))
+    except Exception:
+        if hit and now - hit[0] < 180:
+            return hit[1]
+        rows = []
+    _kline_cache[pair] = (now, rows)
+    return rows
 
 
 def coin_impulse_pct(pair: str, seconds: float, now: float | None = None) -> float | None:
@@ -85,16 +130,6 @@ def coin_impulse_pct(pair: str, seconds: float, now: float | None = None) -> flo
     if latest_ts - anchor[0] < seconds * 0.7 or anchor[1] <= 0:
         return None
     return (latest_px / anchor[1] - 1.0) * 100.0
-
-
-def _impulse_ok(direction: str, impulse: float | None, cfg: dict) -> bool:
-    if impulse is None:
-        return False
-    lo = float(cfg.get("coin_confirm_min_pct", 0.12))
-    hi = float(cfg.get("coin_confirm_max_pct", 1.20))
-    if direction == "SHORT":
-        return -hi <= impulse <= -lo
-    return lo <= impulse <= hi
 
 
 def _paper_fill(price: float, is_buy: bool, slip_pct: float) -> float:
@@ -328,42 +363,34 @@ def _recent_candle_stops(pair: str, mode: str, window_s: float) -> int:
     return int(row["c"] or 0) if row else 0
 
 
-def _pick_direction(cfg: dict) -> str | None:
-    """
-    Scalp bias on the live tape, not the 1h candle.
-    SHORT only when sell pressure is heavy AND BTC is not ticking up over the
-    same half-minute the coin has to confirm. LONG only if prefer_short is off.
-    """
-    buy = float(MARKET_STATE.get("buy_pressure_pct", 50.0))
-    sell = float(MARKET_STATE.get("sell_pressure_pct", 50.0))
-    pressure_ts = float(MARKET_STATE.get("pressure_ts") or 0.0)
-    max_age = float(cfg.get("pressure_max_age_seconds", 30))
-    if pressure_ts <= 0 or (time.time() - pressure_ts) > max_age:
-        return None
-
+def _btc_blocks(direction: str, cfg: dict) -> bool:
+    """True when BTC's last half-minute is running against this scalp."""
     window = float(cfg.get("coin_confirm_seconds", 30))
-    btc_impulse = coin_impulse_pct("BTC/USDT", window)
-    block_up = float(cfg.get("btc_block_if_up_pct", 0.08))
+    impulse = coin_impulse_pct("BTC/USDT", window)
+    if impulse is None:
+        return False
+    block = float(cfg.get("btc_block_if_up_pct", 0.15))
+    if direction == "SHORT" and impulse > block:
+        return True
+    if direction == "LONG" and impulse < -block:
+        return True
+    return False
 
-    prefer_short = bool(cfg.get("prefer_short", True))
-    if sell >= float(cfg["entry_min_sell_pressure_pct"]) and buy <= float(cfg["entry_max_buy_pressure_pct"]):
-        if btc_impulse is None or btc_impulse > block_up:
-            return None
-        return "SHORT"
-    if not prefer_short and buy >= float(cfg.get("entry_min_buy_pressure_pct", 70.0)):
-        if btc_impulse is None or btc_impulse < -block_up:
-            return None
-        return "LONG"
-    return None
+
+def _chasing(direction: str, impulse: float | None, cfg: dict) -> bool:
+    if impulse is None:
+        return False
+    cap = float(cfg.get("coin_confirm_max_pct", 1.20))
+    if direction == "SHORT" and impulse <= -cap:
+        return True
+    if direction == "LONG" and impulse >= cap:
+        return True
+    return False
 
 
 def _open_entry(mode: str, cfg: dict) -> str | None:
     if _account_on_cooldown(mode, float(cfg.get("account_entry_cooldown_seconds", 45))):
         return "account_cooldown"
-
-    direction = _pick_direction(cfg)
-    if not direction:
-        return "no_pressure_edge"
 
     open_rows = execute_query(
         """SELECT pair FROM futures_trades
@@ -406,10 +433,14 @@ def _open_entry(mode: str, cfg: dict) -> str | None:
     window = float(cfg.get("coin_confirm_seconds", 30))
     ban_count = int(cfg.get("pair_stop_ban_count", 2))
     ban_window = float(cfg.get("pair_stop_ban_seconds", 900))
+    prefer_short = bool(cfg.get("prefer_short", False))
     chosen = None
+    chosen_stats = None
     chosen_impulse = None
     saw_ban = False
-    for p in pairs:
+    saw_btc = False
+    saw_chase = False
+    for p in pairs[:8]:
         pair = p["pair"]
         base = pair.split("/")[0]
         if base in skip_bases or pair in held:
@@ -423,17 +454,38 @@ def _open_entry(mode: str, cfg: dict) -> str | None:
         if px <= 0:
             continue
         note_tape(pair, px)
-        impulse = coin_impulse_pct(pair, window)
-        if not _impulse_ok(direction, impulse, cfg):
+        stats = score_klines(load_klines(pair))
+        if not stats:
             continue
-        chosen = (pair, px)
-        chosen_impulse = impulse
-        break
+        direction = pick_side(stats, cfg)
+        if prefer_short and direction == "LONG":
+            continue
+        if not direction:
+            continue
+        if _btc_blocks(direction, cfg):
+            saw_btc = True
+            continue
+        impulse = coin_impulse_pct(pair, window)
+        if _chasing(direction, impulse, cfg):
+            saw_chase = True
+            continue
+        strength = abs(float(stats["blend15"]))
+        if chosen is None or strength > chosen[0]:
+            chosen = (strength, direction, pair, px)
+            chosen_stats = stats
+            chosen_impulse = impulse
 
     if not chosen:
-        return "pair_on_stop_ban" if saw_ban else "no_coin_impulse"
+        if saw_btc:
+            return "btc_against"
+        if saw_chase:
+            return "chasing"
+        if saw_ban:
+            return "pair_on_stop_ban"
+        return "no_coin_pressure"
 
-    pair, quote = chosen
+    _, direction, pair, quote = chosen
+    ctx_stats = chosen_stats or {}
     is_buy = direction == "LONG"
     fill = _paper_fill(quote, is_buy=is_buy, slip_pct=slip)
     notional = margin * lev
@@ -448,9 +500,11 @@ def _open_entry(mode: str, cfg: dict) -> str | None:
     ctx = {
         "engine": ENGINE_TAG,
         "protocol": cfg.get("protocol_target", "future_legacy"),
-        "buy_pressure_pct": float(MARKET_STATE.get("buy_pressure_pct", 50.0)),
-        "sell_pressure_pct": float(MARKET_STATE.get("sell_pressure_pct", 50.0)),
-        "coin_impulse_pct": round(float(chosen_impulse or 0.0), 4),
+        "buy_pressure_pct": round(float(ctx_stats.get("buy15") or 0.0), 2),
+        "sell_pressure_pct": round(float(ctx_stats.get("sell15") or 0.0), 2),
+        "blend5": round(float(ctx_stats.get("blend5") or 0.0), 3),
+        "blend15": round(float(ctx_stats.get("blend15") or 0.0), 3),
+        "coin_impulse_pct": None if chosen_impulse is None else round(float(chosen_impulse), 4),
         "btc_impulse_pct": coin_impulse_pct("BTC/USDT", float(cfg.get("coin_confirm_seconds", 30))),
         "recovery_started_at": None,
     }
@@ -484,8 +538,8 @@ def _open_entry(mode: str, cfg: dict) -> str | None:
         "legacy_scalp",
         f"[{ACCT_ID}] PAPER ENTRY: {direction} on {pair} at ${fill:,.4f} "
         f"(Margin: ${margin:.2f} @ {lev}x | fee ${entry_fee:.3f}) | "
-        f"Scalp: sell={ctx['sell_pressure_pct']:.1f}% coin={ctx['coin_impulse_pct']:+.2f}% "
-        f"in {float(cfg.get('coin_confirm_seconds', 30)):.0f}s",
+        f"Scalp {direction}: 15m sell={ctx['sell_pressure_pct']:.0f}% "
+        f"buy={ctx['buy_pressure_pct']:.0f}% blend={ctx['blend15']:+.2f}%",
     )
     return None
 

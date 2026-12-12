@@ -159,12 +159,12 @@ LEGACY_SCALP_CONFIG = {
     "max_open_positions": 1,             # One idea. Four shorts was the same BTC bet four times.
     "fee_pct": 0.05,
     "paper_slippage_pct": 0.02,
-    "prefer_short": True,                # Tape is short-heavy (HF ~94% short in the studied window)
+    "prefer_short": False,               # Their bot takes the coin's side. Longs paid on the same exit.
     "loop_seconds": 1,
     "max_hold_seconds": 90,              # HF holds are usually 20–90s, not hours
     "timeout_min_fav_pct": 0.40,         # after max hold, exit if not already clearly green
-    # Scalp clock is seconds. Don't short while BTC itself is ticking up right now.
-    "btc_block_if_up_pct": 0.08,
+    # BTC only vetoes. A coin short is blocked when BTC's last 30s is ripping up.
+    "btc_block_if_up_pct": 0.15,
     "paper_only": True,                  # Never place LIVE orders from this engine
     "min_volume_24h_usd": 20_000_000,
     "account_entry_cooldown_seconds": 45,
@@ -180,14 +180,17 @@ LEGACY_SCALP_CONFIG = {
     "sl_recovery_max_seconds": 45,
     "sl_recovery_exit_abs_pct": 0.10,    # back within 0.10% of entry → recovery exit
     "weak_recovery_min_pct": 1.80,
-    # Scalper pre-trade, on the last half-minute — not the 1h chart.
-    # 55% BTC sell was firing on a 59% tape and shorting whatever was liquid.
-    "entry_min_sell_pressure_pct": 70.0,
+    # Coin 5m/15m pressure, measured on that coin. Their published shorts were
+    # 68–98% sell with the 15m blend already down 1.3–3.9%. Longs were the mirror.
+    "coin_sell_min_pct": 75.0,
+    "coin_buy_min_pct": 75.0,
+    "coin_blend_min_pct": 1.0,
+    "entry_min_sell_pressure_pct": 70.0,  # unused by the coin entry; kept so old callers don't break
     "entry_max_buy_pressure_pct": 30.0,
-    "entry_min_buy_pressure_pct": 70.0,  # for LONGs if prefer_short is off
-    "coin_confirm_seconds": 30,          # the coin's own last 30 seconds
-    "coin_confirm_min_pct": 0.12,        # impulse has started
-    "coin_confirm_max_pct": 1.20,        # impulse is not already over — don't chase
+    "entry_min_buy_pressure_pct": 70.0,
+    "coin_confirm_seconds": 30,          # chase check only: last 30 seconds
+    "coin_confirm_min_pct": 0.12,
+    "coin_confirm_max_pct": 1.20,        # last 30s already ran this far — don't chase
     "pressure_max_age_seconds": 30,
 }
 
